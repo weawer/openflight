@@ -9,13 +9,17 @@ interchangeable and they do not share a mount.
 
 ## OPS243-A
 
-Place it **3–5 feet behind the tee**, pointing down the target line.
+Place the unit so the ball sits **about 1.8-2.0 m (6-6.5 ft) in front of the
+enclosure front**, pointing down the target line. The exact standard is still
+being benchmarked; see [standard setup](../iwr6843/mounting.md#standard-setup).
+Closer, the OPS can saturate on woods and driver (seen at 1.5 m and at
+6 ft / 1.83 m; [#393](https://github.com/open-flight/openflight/issues/393)).
 
 ```
                 Ball flight direction
                 ======================>
 
-  [Tee]  ←--- 3-5 ft ---→  [OPS243-A]
+  [Tee]  ←--- ~1.8-2.0 m ---→  [OPS243-A]
 ```
 
 Doppler measures the velocity component **along the beam**. Pointing down the
@@ -36,8 +40,8 @@ You must measure and supply:
 
 | Value | Flag |
 | --- | --- |
-| Antenna-centre to tee slant range | `--iwr6843-tee-m` |
-| Antenna-centre to net range | `--iwr6843-net-m` |
+| Enclosure face to the centre of the ball (the array depth is added) | `--iwr6843-tee-m` |
+| Enclosure front to the net (the array depth is added) | `--iwr6843-net-m` |
 | Ball-centre height above the mat | `--iwr6843-ball-height-m` |
 | Mount tilt | `--iwr6843-tilt-deg`, else a [saved phone calibration](../ios-ble.md#calibrate-ti-radar-tilt-with-the-phone), else the calibration JSON |
 | Antenna-centre height | from the calibration JSON, or `--iwr6843-radar-height-m` |

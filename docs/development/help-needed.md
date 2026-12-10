@@ -17,9 +17,9 @@ the [Kanban board](https://github.com/orgs/open-flight/projects/1).
 
 **The goal is to not need the sound trigger at all.** Experimental IWR6843
 firmware detects the shot by itself and starts the capture, with no
-microphone in the loop. It lives on the
-[`feat/iwr-self-trigger`](https://github.com/open-flight/openflight/tree/feat/iwr-self-trigger)
-branch and needs testing on real OpenFlight rigs. If you have a working build
+microphone in the loop. Turn it on with `--iwr6843-self-trigger` (see
+[Builds without a sound detector](../iwr6843/wiring.md#without-a-sound-detector-self-trigger));
+it needs testing on real OpenFlight rigs. If you have a working build
 with an IWR6843, say so on Discord.
 
 **Test it on the new radar mount.** Print the
@@ -60,7 +60,8 @@ beside the ball, counted with and without the corridor.
 
 Useful to report: missed shots, false triggers (and what caused them),
 indoor versus outdoor, club types, and how it compares with the sound trigger
-on the same session.
+on the same session. What to record and how to package it is in
+[Share your test data](../iwr6843/test-sessions.md#share-your-test-data).
 
 ## Compare against TrackMan 4
 
