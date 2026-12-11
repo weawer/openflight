@@ -59,16 +59,37 @@ class FakeIWRRuntime:
         club,
         club_speed_mph=None,
         tilt_deg=None,
-    ):
-        """Delegate to the ``process_shot`` callable given at construction."""
+        tee_range_m=None,
+        range_prior=None,
+        range_prior_rejection=None,
+        roll_deg=None,
+        calibration=None,
+    ):  # pylint: disable=too-many-arguments
+        """Delegate to the ``process_shot`` callable given at construction.
+
+        The fusion-era arguments reach it only when set, so a callable written
+        for the original five keeps working.
+        """
         if self._process_shot is None:
             return SimpleNamespace(capture=None, measurement=None, club_path=None)
+        extra = {
+            name: value
+            for name, value in (
+                ("tee_range_m", tee_range_m),
+                ("range_prior", range_prior),
+                ("range_prior_rejection", range_prior_rejection),
+                ("roll_deg", roll_deg),
+                ("calibration", calibration),
+            )
+            if value is not None
+        }
         return self._process_shot(
             impact_timestamp=impact_timestamp,
             ball_speed_mph=ball_speed_mph,
             club=club,
             club_speed_mph=club_speed_mph,
             tilt_deg=tilt_deg,
+            **extra,
         )
 
     def plan_late_window(self, *, ball_speed_mph, launch_angle_deg, spin_rpm):

@@ -82,7 +82,10 @@ def test_send_config_keeps_every_reply(monkeypatch, tmp_path):
 
     radar.send_config(str(cfg), responses=responses)
 
+    # debugCfg 0 first: it clears a debug stream or an open l3sparse read a
+    # crashed session left, so sensorStop is a real command (self-trigger driver).
     assert [command for command, _reply in responses] == [
+        "debugCfg 0",
         "sensorStop",
         "flushCfg",
         "channelCfg 15 7 0",

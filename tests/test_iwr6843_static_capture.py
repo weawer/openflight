@@ -541,6 +541,7 @@ def test_back_to_back_captures_through_the_driver_lose_no_command(tmp_path, monk
     assert firmware.dumps == 2
     assert firmware.active is False
     one_capture = [
+        "debugCfg 0",  # the driver's first line, before its own sensorStop
         "sensorStop",
         "flushCfg",
         "profileCfg exact bytes",

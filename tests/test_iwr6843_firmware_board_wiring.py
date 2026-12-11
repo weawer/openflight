@@ -650,8 +650,16 @@ def test_the_dump_format_names_version_11_as_the_host_does():
     from openflight.iwr6843 import dump
 
     header = (FIRMWARE_DIR / "dump_format.h").read_text(encoding="utf-8")
-    version = int(re.search(r"#define L3_DUMP_VERSION_FIRE (\d+)", header).group(1))
-    assert version == dump.DUMP_VERSION_FIRE == dump.MAX_SUPPORTED_DUMP_VERSION == 11
+
+    def defined(name: str) -> int:
+        return int(re.search(rf"#define {name} (\d+)", header).group(1))
+
+    assert defined("L3_DUMP_VERSION_FIRE") == dump.DUMP_VERSION_FIRE == 11
+    # Fusion's evidence formats, renumbered after the fire record: reserved in the
+    # header, parsed by the host, emitted by no firmware yet. The host reads up to them.
+    assert defined("L3_DUMP_VERSION_EVIDENCE_TEMPERATURE") == dump.DUMP_VERSION_EVIDENCE_TEMPERATURE
+    assert defined("L3_DUMP_VERSION_EVIDENCE") == dump.DUMP_VERSION_EVIDENCE
+    assert dump.MAX_SUPPORTED_DUMP_VERSION == dump.DUMP_VERSION_EVIDENCE == 13
 
 
 def test_triggerlog_fire_prints_the_record_and_its_points():

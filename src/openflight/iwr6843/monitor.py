@@ -767,16 +767,29 @@ class IWR6843CaptureMonitor:
         """Whether the radar takes the firmware's CLI settings (version, tee band,
         calibration, the self-trigger). The serial process says it does not
         (``IWR6843SerialProcess.takes_cli_settings``): it only configures, dumps and
-        reports health, and those settings serve only the onboard result."""
-        return getattr(self.radar, "takes_cli_settings", True)
+        reports health, and those settings serve only the onboard result. A radar
+        that does not say takes them when it has the setters (the in-process
+        driver); one that has none (a plain dump source) is configured as the
+        serial process is."""
+        declared = getattr(self.radar, "takes_cli_settings", None)
+        if declared is not None:
+            return bool(declared)
+        return all(
+            callable(getattr(self.radar, name, None))
+            for name in ("set_tee_band", "set_ball_snr", "set_radar_cal", "set_elements")
+        )
 
     def _log_firmware_version(self) -> None:
         """Record the flashed image; a failed query never blocks startup."""
         if not self._radar_takes_cli_settings:
             logger.info("[IWR6843] Serial-process radar: firmware version not queried")
             return
+        query = getattr(self.radar, "firmware_version", None)
+        if not callable(query):
+            logger.info("[IWR6843] Radar cannot report its firmware version; not queried")
+            return
         try:
-            self.firmware_version = self.radar.firmware_version()
+            self.firmware_version = query()
         except RuntimeError as exc:
             logger.warning("[IWR6843] Could not read firmware version: %s", exc)
             return

@@ -648,17 +648,10 @@ def test_corpus_grid_search_reaches_a_condition_number_past_the_divergence_thres
         if len(indices) < 12:
             continue
         checked_any = True
-        vertical_delta_m = cal.tee_ball_height_m - cal.radar_height_m
-        tee_x_m = math.sqrt(max(cal.tee_range_m**2 - vertical_delta_m**2, 0.25))
-        model_geometry = {
-            "speed_ms": ball_speed_mph / lcmf_mod.MPH_PER_MS,
-            "tee_x_m": tee_x_m,
-            "ball_height_m": cal.tee_ball_height_m,
-            "radar_height_m": cal.radar_height_m,
-            "tilt_rad": cal.tilt_rad,
-            "tx_order": tx_order,
-            "tdm_tau_s": prepared.tdm_tau_s,
-        }
+        # The solver's own geometry (antenna phase centre, lateral offset), not a copy of it.
+        model_geometry = lcmf_mod._model_geometry(
+            cal, ball_speed_mph=ball_speed_mph, tx_order=tx_order, tdm_tau_s=prepared.tdm_tau_s
+        )
         range_m = cache["r"][indices]
         grid_deg = np.arange(-5.0, 45.0 + grid_step_deg / 2.0, grid_step_deg)
         for model in ("two8", "four4_path_tdm"):

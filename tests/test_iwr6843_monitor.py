@@ -2546,3 +2546,31 @@ def test_a_radar_that_cannot_report_its_state_is_left_alone_after_a_capture(tmp_
     assert radar.configured == 0
     capture = monitor.capture_for_shot(None, timeout_s=0.0)
     assert capture is not None and capture.valid
+
+
+@pytest.mark.parametrize(
+    "radar, takes",
+    [
+        (SimpleNamespace(takes_cli_settings=False, set_tee_band=lambda *_: True), False),
+        (SimpleNamespace(takes_cli_settings=True), True),
+        (
+            SimpleNamespace(
+                set_tee_band=lambda *_: True,
+                set_ball_snr=lambda *_: True,
+                set_radar_cal=lambda *_: True,
+                set_elements=lambda *_: True,
+            ),
+            True,
+        ),
+        (SimpleNamespace(send_config=lambda *_: None, read_dump=lambda: b""), False),
+    ],
+    ids=["declared-no", "declared-yes", "has-the-setters", "plain-dump-source"],
+)
+def test_which_radars_take_the_firmware_cli_settings(tmp_path, radar, takes):
+    """Merge with fusion: the serial process says it takes none; a radar that
+    does not say takes them only when it has the setters, so a plain dump
+    source is configured with the cfg alone instead of failing at start."""
+    monitor = IWR6843CaptureMonitor(
+        config_path=tmp_path / "unused.cfg", output_dir=tmp_path / "dumps", radar=radar
+    )
+    assert monitor._radar_takes_cli_settings is takes  # pylint: disable=protected-access
