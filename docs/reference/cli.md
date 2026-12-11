@@ -55,7 +55,7 @@ How a capture is initiated and framed.
 | `--trigger-threshold`, `--speed-trigger-threshold`, `--trigger-speed` | float | Internal or host speed-trigger threshold in mph; hardware default `25` |
 | `--trigger-magnitude` | int; default `25` | OPS243 internal trigger magnitude (`SMn`, 1-2000) |
 | `--pre-trigger-segments` | int; default `6` | Internal hardware-trigger pre-trigger segments (`S#n`, 0-32) |
-| `--sound-pre-trigger` | int; default `16` | Pre-trigger segments S#n, 0-32 (default: 16 = 50/50 split, each segment ~4.27ms at 30ksps) |
+| `--sound-pre-trigger` | int; default `16` | Pre-trigger segments S#n, 0-32 (default: 16 = 50/50 split, also with `--iwr6843-self-trigger`; each segment ~4.27ms at 30ksps) |
 
 ## IWR6843 angle radar
 
@@ -66,14 +66,41 @@ The supported angle radar.
 | `--iwr6843` | flag | Enable TI IWR6843 L3 capture and LCMF-v2 vertical launch angle (per-antenna paths from the rig file). Requires `--rig-geometry`. |
 | `--rig-geometry` | path; no default in the server | Enclosure rig file; the radar's height, tilt and offset and the camera's height and offsets come only from it (required with `--iwr6843` and `--camera-capture`). `start-kiosk.sh` passes `config/enclosure_v3_rig_geometry.json` unless another file is given. |
 | `--iwr6843-port` | — | TI serial port (auto-detect by default) |
-| `--iwr6843-config` | default `config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg` | TI RF config matching the flashed L3 firmware |
-| `--iwr6843-cal` | default `config/iwr6843_calibration_reference.json` | TI complex array/range calibration JSON |
+| `--iwr6843-config` | default `config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg`; with `--iwr6843-self-trigger`, `config/iwr6843_l3dump_wide_24f2ms_53bin_iq16_window_hann.cfg` | TI RF config matching the flashed L3 firmware |
+| `--iwr6843-cal` | default this board's `~/.config/openflight/iwr6843_calibration.json` when it exists, else `config/iwr6843_calibration_reference.json` | TI complex array/range calibration JSON |
+| `--iwr6843-save-dumps` / `--no-iwr6843-save-dumps` | default on with the sound gate, off with `--iwr6843-self-trigger` | Save every shot's raw TI `.l3dump`, plus the session's capture manifest. `--debug` and cloud raw uploads keep them on disk regardless |
+| `--iwr6843-tee-m` | float, metres from the enclosure front; minimum `1.4` | Override the setup record's tee. The array depth is added internally. Required by `--iwr6843-self-trigger` |
+| `--iwr6843-net-m` | float, metres from the enclosure front | Override the setup record's net. The array depth is added internally |
+| `--iwr6843-array-depth-m` | float; default the calibration's `array_depth_m`, else `0.027` | Antenna array depth behind the enclosure front, added to `--iwr6843-tee-m` and `--iwr6843-net-m` |
 | `--iwr6843-trigger-pin` | int; default `17` | BCM GPIO receiving the shared sound-trigger edge (default: 17) |
 | `--iwr6843-ball-height-m` | float; default one ball radius (`0.02135`) | Ball-center height above the surface it rests on (default: one ball radius, a ball on the ground; a teed ball sits higher) |
 | `--iwr6843-tx-order` | choices: `auto`, `normal`, `reversed`; default `auto` | TI TDM chirp order; auto reads the chirp masks from the cfg |
 | `--iwr6843-capture-timeout` | float; default `16.0` | Maximum seconds an OPS shot waits for its TI UART dump |
-| `--iwr6843-output-dir` | — | Raw TI dump directory when --debug is enabled (default: <session-log-dir>/iwr6843) |
+| `--iwr6843-output-dir` | — | Raw TI dump directory, used while raw dumps are saved (default: <session-log-dir>/iwr6843) |
 | `--iwr6843-horizontal-phase-reference-rad` | float | Static target-line phase measured by horizontal aim calibration. Subtracted from the TX2 horizontal proxy before angle conversion. |
+| `--iwr6843-flight` | choices: `net`, `range`, `course`; default `net` | `net` clamps ball tracks at the net; `range` or `course` keeps returns past it and, with the self-trigger, takes two late looks that measure the descent (the landing angle) |
+
+### IWR6843 self-trigger (experimental)
+
+The IWR6843 firmware freezes its own ring when the club reaches the ball and the
+Pi sends `S!` to the OPS243 over its serial link. No sound detector is needed;
+disconnect its GATE from OPS `HOST_INT` if one is fitted. The board's own
+result is the shot. The settings below the first four are the board's own and
+are refused without `--iwr6843-self-trigger`.
+
+| Flag | Type / default | Description |
+| --- | --- | --- |
+| `--iwr6843-self-trigger` | flag | Fire on the firmware's club track instead of the sound-gate edge. Requires `--iwr6843-tee-m` and `--trigger sound` |
+| `--iwr6843-self-trigger-bin` | int | Range bin the trigger watches (default: two bins short of the ball, moved by the offset) |
+| `--iwr6843-self-trigger-offset-m` | float; default `0.2` | Move the default trigger bin downrange, in whole bins; negative moves it toward the radar. Not with `--iwr6843-self-trigger-bin` |
+| `--iwr6843-self-trigger-snr` | float; default `1` | Club threshold as a multiple of the firmware's noise floor, at least 1 |
+| `--iwr6843-veto-no-ball` | flag | Skip the readback and rearm when the board saw no ball flight |
+| `--iwr6843-ball-detector` | choices: `off`, `on`, `follow`; default `off` | Firmware ball-placement detector; `on` drives the setup banner, `follow` also aims the trigger at the locked ball |
+| `--iwr6843-setup-poll-s` | float; default `1.0` | Seconds between the setup banner's ball status polls |
+| `--iwr6843-full-capture` | flag | Transfer all IWR samples (about 7 s per shot). Also needs saved dumps |
+| `--no-iwr6843-onboard-track` | flag | Turn off the firmware's onboard club and ball tracking |
+| `--iwr6843-tee-band-bins` | float; default `6` | Width of the tee band the trackers ignore; 0 turns it off (experimental) |
+| `--iwr6843-ball-snr` | float; default the firmware's `1` | Ball tracker threshold, 1..1e6 |
 
 ## Inclinometer
 
@@ -100,8 +127,8 @@ writes and the kiosk applies between shots, without a restart.
 
 The old setup flags are refused: `--camera-ball-box`, `--camera-hitting-zone`,
 `--camera-setup-ball`, the `--target-line-*` flags,
-`--camera-capture-horizontal-offset-deg`, `--iwr6843-azimuth-offset-deg`, every
-`--iwr6843-tee-*` flag, `--tee-side-offset-m`, `--iwr6843-net-m` / `--net-range-m`,
+`--camera-capture-horizontal-offset-deg`, `--iwr6843-azimuth-offset-deg`, the
+other `--iwr6843-tee-*` range flags, `--tee-side-offset-m`, `--net-range-m`,
 `--iwr6843-net-range-source`, `--solved-camera-height-m`, the
 `--scene-lens-height-solved-*` flags, `--camera-capture-mount-height-m`,
 `--camera-capture-lateral-offset-m`, `--camera-capture-forward-offset-m`,

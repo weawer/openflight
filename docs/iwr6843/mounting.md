@@ -25,8 +25,11 @@ until it hits the net or leaves the radar's range. The longer that flight, the
 more frames the radar gets of the ball, and in theory the better the reading.
 So place the unit and the tee to leave as much room to the net as the space
 allows. For the same reason, an outdoor range should in theory read better than
-a net indoors. On the `feat/iwr-self-trigger` branch, tell it which with
-`--iwr6843-flight range` or `net`.
+a net indoors. With the self-trigger, tell it which with
+`--iwr6843-flight range`, `course` or `net` (the default). In open flight
+(`range` or `course`) the radar takes two late looks at the ball either side
+of its apex after the shot is shown; a measured descent becomes the shot's
+landing angle. A missed look leaves the landing angle empty.
 
 ## Measure The Geometry
 
@@ -38,8 +41,8 @@ OpenFlight takes no typed geometry. Each input has one source:
 |---|---|
 | Antenna-face mount tilt | the enclosure's rig file (`--rig-geometry`) |
 | Antenna-center height above the hitting surface | the rig file, or the setup's radar-solved lens height |
-| Resting ball's slant range | the unit's [setup record](../reference/configuration.md#configopenflightsetupjson): a prior; each shot is ranged from its own capture |
-| Net range | the setup record; without one, 4.6 m labelled `default_not_measured` |
+| Resting ball's slant range | the unit's [setup record](../reference/configuration.md#configopenflightsetupjson): a prior; each shot is ranged from its own capture. `--iwr6843-tee-m` overrides it (and the self-trigger requires it) |
+| Net range | the setup record; without one, 4.6 m labelled `default_not_measured`. `--iwr6843-net-m` overrides it |
 | Ball-center height | `--iwr6843-ball-height-m` (default one ball radius, a ball on the ground) |
 
 There is no tee-range default. Without a ball range in the setup record, each
@@ -75,16 +78,13 @@ the CAD puts the antenna center:
   measured 52.5 mm with a ruler
   ([#339](https://github.com/open-flight/openflight/issues/339)), so measure
   yours.
-- **27 mm behind the front face** at antenna height. Tape `tee-m` and `net-m`
-  from the front face, directly in front of the IWR (not the bottom lip), and
-  add 27 mm.
+- **27 mm behind the front face** at antenna height. Tape `--iwr6843-tee-m`
+  and `--iwr6843-net-m` from the front face, directly in front of the IWR (not
+  the bottom lip). The software adds the depth itself, so do **not** add the
+  27 mm; `--iwr6843-array-depth-m` (or the calibration file's
+  `array_depth_m`) changes it for another front.
 - **46.4 mm from the case's left side**, seen from the front. The target line
   runs through this point.
-
-!!! note "On the `feat/iwr-self-trigger` branch"
-
-    There, `tee-m` and `net-m` are taped from the front face and the software
-    adds the depth itself, so do **not** add the 27 mm.
 
 The rig file supplies both antenna geometry and mount tilt for the kiosk.
 A change to the mount should be reflected in that file and followed by a new setup.

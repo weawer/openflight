@@ -9,8 +9,13 @@ capture looks right before hitting a full session.
 
 ## Start OpenFlight
 
-The kiosk keeps each TI dump for inspection, offline replay and offline timing
-(`--no-iwr6843-save-dumps` keeps them in memory only). For the first run, add
+With the sound detector the kiosk keeps each TI dump for inspection, offline
+replay and offline timing (`--no-iwr6843-save-dumps` keeps them in memory
+only). With the self-trigger the board's own result is the shot and no dump
+is read back unless you pass `--iwr6843-save-dumps` (or `--debug`, or enable
+cloud raw uploads). A session that saves dumps also writes
+`manifest_<session>.json` next to them: the setup, the flags and which inputs
+were defaults rather than measured. For the first run, add
 `--debug` for verbose output. This example uses the Option A GPIO UART path. Replace the
 example geometry with your measurements:
 
@@ -26,6 +31,26 @@ scripts/start-kiosk.sh --debug \
 
 For Option B, replace `/dev/ttyAMA0` after `--radar-port` with the OPS USB serial
 device, preferably its stable `/dev/serial/by-id/...` path.
+
+Without a sound detector, start the self-trigger instead. It needs the tee
+taped from the enclosure front on the command line, because the board takes
+its trigger bin when it is configured, before the setup record is read:
+
+```bash
+scripts/start-kiosk.sh --debug \
+  --radar-port /dev/ttyAMA0 \
+  --iwr6843 \
+  --iwr6843-self-trigger \
+  --iwr6843-tee-m 1.575 \
+  --session-location home
+```
+
+Without `--iwr6843-config` the self-trigger uses the wide 2 ms Hann profile
+and the sound detector the wide 3 ms one. The board-only settings
+(`--iwr6843-veto-no-ball`, `--iwr6843-ball-detector`, `--iwr6843-full-capture`,
+`--no-iwr6843-onboard-track`, `--iwr6843-tee-band-bins`, `--iwr6843-ball-snr`)
+are refused without `--iwr6843-self-trigger`; `--iwr6843-full-capture` also
+needs `--iwr6843-save-dumps`.
 
 The example uses the recommended wide profile. To test dense impact sampling,
 change only the config argument to:
