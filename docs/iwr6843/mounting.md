@@ -31,6 +31,30 @@ a net indoors. With the self-trigger, tell it which with
 of its apex after the shot is shown; a measured descent becomes the shot's
 landing angle. A missed look leaves the landing angle empty.
 
+## Standard Setup
+
+The standard tee distance is **not decided yet**. Somewhere around 1.8 to
+2.0 m is the candidate: closer, the OPS243 can saturate on woods and driver
+([#393](https://github.com/open-flight/openflight/issues/393)); further, the
+IWR6843's ball echo gets weaker and its launch angles may get noisier. A
+noise and launch-angle benchmark at several distances
+([#392](https://github.com/open-flight/openflight/issues/392)) will settle it
+([#385](https://github.com/open-flight/openflight/issues/385)). Until then:
+
+- **Tape the tee** from the enclosure front face (at antenna height) to the
+  ball centre, along the target line.
+- **Record the exact reading**, not a target value, and pass it as
+  `--iwr6843-tee-m` (required by the self-trigger; it overrides the setup
+  record's ball range).
+- **Keep one distance per session**, and say which in anything you share.
+- **Moved the unit? Tape again and restart** with the new `--iwr6843-tee-m`.
+  The tee is read once at startup and nothing detects a move, so a stale
+  value aims the self-trigger at the wrong range: it can miss every shot.
+
+The self-trigger has no tee default on the kiosk, so pass your own tee. The ball
+detector's banner may call a tee beyond 1.75 m "too far"; that is the old
+band, not a fault.
+
 ## Measure The Geometry
 
 OpenFlight takes no typed geometry. Each input has one source:
