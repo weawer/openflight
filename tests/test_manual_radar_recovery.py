@@ -1,6 +1,6 @@
 """Tests for manual OPS243 radar recovery."""
 
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -83,5 +83,17 @@ def test_manual_recovery_refuses_live_capture_thread():
         monitor.reinitialize_radar()
 
     monitor.stop.assert_called_once()
+    monitor.radar.prepare_persisted_rolling_buffer.assert_not_called()
+    monitor.start.assert_not_called()
+
+
+def test_manual_recovery_refuses_pending_housekeeping():
+    monitor = make_monitor()
+    monitor.trigger.finish_housekeeping.return_value = False
+
+    with pytest.raises(RuntimeError, match="re-arm is still in progress"):
+        monitor.reinitialize_radar()
+
+    monitor.trigger.finish_housekeeping.assert_called_once_with(timeout_s=0.0)
     monitor.radar.prepare_persisted_rolling_buffer.assert_not_called()
     monitor.start.assert_not_called()

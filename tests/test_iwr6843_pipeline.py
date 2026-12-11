@@ -9,10 +9,19 @@ flip, header-driven geometry and time order.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
-from openflight.iwr6843 import Calibration, estimate_lcmf_v1, lcmf, process_dump, tracking
+from openflight.iwr6843 import (
+    Calibration,
+    antennas,
+    estimate_lcmf_v1,
+    lcmf,
+    process_dump,
+    tracking,
+)
 from openflight.iwr6843.dump import (
     HEADER,
     MAGIC,
@@ -38,12 +47,86 @@ from openflight.iwr6843.lcmf import (
     _tx2_horizontal_proxy,
     prepare_lcmf_capture,
 )
-from openflight.iwr6843.music import LAM, steer
+from openflight.iwr6843.music import LAM
 from openflight.iwr6843.shot import ShotMeasurement, geometry_from_header
 from openflight.iwr6843.tracking import LOOP_PRI_S, RANGE_SPAN_M, BallTrack
 
 TAU_S = 45e-6
 RADAR_HEIGHT_M = 0.152
+GRAVITY_MS2 = 9.81
+_FLOOR_MIRROR = np.array([1.0, 1.0, -1.0])
+
+
+def _synth_chirp_antennas(n_tx: int, tx_order: str) -> tuple[str, ...]:
+    """The physical transmitter of each chirp in a loop, as the configs fire them."""
+    if n_tx == 3:
+        if tx_order != "normal":
+            raise ValueError("three-TX captures fire TX1, TX2, TX3")
+        return ("TX1", "TX2", "TX3")
+    if tx_order == "normal":
+        return ("TX1", "TX3")
+    if tx_order == "reversed":
+        return ("TX3", "TX1")
+    raise ValueError(f"unsupported TX order: {tx_order}")
+
+
+def synth_ball_position(
+    t_s,
+    *,
+    speed_ms,
+    launch_deg,
+    tee_m,
+    layout,
+    tilt_deg,
+    ball_height_m,
+    lateral_m=0.0,
+    accel_ms2=0.0,
+    gravity_ms2=GRAVITY_MS2,
+    horizontal_deg=0.0,
+):
+    """The ball's (forward, lateral, up) at ``t_s`` after it leaves the tee.
+
+    Antenna frame (``AntennaLayout.positions_m``): origin below the phase centre,
+    heights above the hitting surface. ``tee_m`` is the slant range to the resting
+    ball; ``horizontal_deg`` is target-right (+) of the boresight.
+    """
+    centre_m = layout.phase_centre_height_m(np.radians(tilt_deg))
+    tee_x = np.sqrt(tee_m**2 - (ball_height_m - centre_m) ** 2 - lateral_m**2)
+    launch = np.radians(launch_deg)
+    heading = np.radians(horizontal_deg)
+    along = speed_ms * t_s + 0.5 * accel_ms2 * t_s * t_s
+    return np.array(
+        [
+            tee_x + along * np.cos(launch) * np.cos(heading),
+            lateral_m + along * np.cos(launch) * np.sin(heading),
+            ball_height_m + along * np.sin(launch) - 0.5 * gravity_ms2 * t_s * t_s,
+        ]
+    )
+
+
+def synth_channel(tx_m, rx_m, ball_m, *, image_gain, res, samples, n_samples):
+    """One TX/RX channel's range samples: every direct and floor path, exactly.
+
+    A floor-bounced leg runs to the antenna mirrored in the hitting surface;
+    ``image_gain`` is one bounce's reflection coefficient. The tone is centred on
+    the ADC window so its range-FFT phase is the carrier at LAM.
+    """
+    legs_tx = (np.linalg.norm(ball_m - tx_m), np.linalg.norm(ball_m - tx_m * _FLOOR_MIRROR))
+    legs_rx = (np.linalg.norm(ball_m - rx_m), np.linalg.norm(ball_m - rx_m * _FLOOR_MIRROR))
+    signal = np.zeros(n_samples, dtype=complex)
+    for tx_bounces, tx_leg in enumerate(legs_tx):
+        for rx_bounces, rx_leg in enumerate(legs_rx):
+            gain = image_gain ** (tx_bounces + rx_bounces)
+            if gain == 0.0:
+                continue
+            path = tx_leg + rx_leg
+            rbin = 0.5 * path / res
+            if rbin >= n_samples - 2:
+                continue
+            carrier = np.exp(1j * 2.0 * np.pi * path / LAM)
+            centred = samples - 0.5 * (n_samples - 1)
+            signal += gain * carrier * np.exp(2j * np.pi * rbin * centred / n_samples)
+    return signal
 
 
 def synth_shot(
@@ -64,55 +147,60 @@ def synth_shot(
     accel_ms2=0.0,
     seed=0,
     tx_order="normal",
+    layout=None,
+    ball_height_m=RADAR_HEIGHT_M,
+    lateral_m=0.0,
+    gravity_ms2=GRAVITY_MS2,
+    horizontal_deg=0.0,
 ):
-    """Raw dump bytes for one synthetic ball flight (+ optional floor image).
+    """Raw dump bytes for one synthetic ball flight, with exact per-antenna paths.
 
-    The cube is built in CHIP conventions (the reverse of physical element
-    order; TX1 block carries the +Doppler TDM phase) so the pipeline's
-    decode path is what's under test. ``accel_ms2`` makes the radial speed
-    time-varying (Doppler phase follows the true displacement; the TDM
-    phase follows the INSTANTANEOUS velocity).
+    Nothing here reuses the estimator's slot map or dictionary, so the pipeline's
+    decode (chip order, TDM correction, canonical channel order) is what's under test.
+    ``layout`` defaults to ``RADAR_HEIGHT_M`` as the RX-row centre of a +90 deg board,
+    matching the ``cal`` fixture.
     """
     rng = np.random.default_rng(seed)
     res = RANGE_SPAN_M / n_samples
     if n_tx not in (2, 3):
         raise ValueError(f"unsupported TX count: {n_tx}")
+    if layout is None:
+        layout = antennas.legacy_layout(RADAR_HEIGHT_M)
+    positions = layout.positions_m(np.radians(tilt_deg))
+    chirp_tx = _synth_chirp_antennas(n_tx, tx_order)
     cpf = n_tx * n_loops
     loop_period_s = LOOP_PRI_S if n_tx == 2 else TX2_LOOP_PERIOD_S
-    tdm_tau_s = TAU_S if n_tx == 2 else TX2_VERTICAL_TDM_TAU_S
     cube = np.zeros((n_frames, cpf, 4, n_samples), dtype=complex)
     samples = np.arange(n_samples)
-    tan_la = np.tan(np.radians(launch_deg))
     for slot in range(n_frames):
         t_slot = ((slot - trigger_frame) % n_frames) * frame_period_us / 1e6
         for loop in range(n_loops):
-            t_s = t_slot + loop * loop_period_s
-            disp = speed_ms * t_s + 0.5 * accel_ms2 * t_s * t_s
-            v_inst = speed_ms + accel_ms2 * t_s
-            x_m = tee_m + disp
-            h_m = tan_la * (x_m - tee_m)  # height above radar plane
-            theta = np.arctan2(h_m, x_m) - np.radians(tilt_deg)
-            rbin = x_m / res
-            if rbin >= n_samples - 2:
-                continue
-            tone = np.exp(2j * np.pi * rbin * samples / n_samples)
-            phys = steer(theta, 8)
-            if image_gain:
-                theta_img = np.arctan2(-(h_m + 2 * RADAR_HEIGHT_M), x_m) - np.radians(tilt_deg)
-                phys = phys + image_gain * steer(theta_img, 8)
-            chip = phys[::-1].copy()  # physical -> chip order
-            doppler = np.exp(1j * 4 * np.pi * disp / LAM)
-            tdm = np.exp(1j * 4 * np.pi * v_inst * tdm_tau_s / LAM)
-            if tx_order == "normal":
-                chirp0, chirp1 = chip[:4], chip[4:] * tdm
-            elif tx_order == "reversed":
-                chirp0, chirp1 = chip[4:], chip[:4] * tdm
-            else:
-                raise ValueError(f"unsupported TX order: {tx_order}")
-            for rx in range(4):
-                chirp_base = n_tx * loop
-                cube[slot, chirp_base, rx] = amp * doppler * chirp0[rx] * tone
-                cube[slot, chirp_base + n_tx - 1, rx] = amp * doppler * chirp1[rx] * tone
+            for chirp, tx_name in enumerate(chirp_tx):
+                # the chirps in a loop fire TDM_TAU_S apart
+                t_s = t_slot + loop * loop_period_s + chirp * TAU_S
+                ball = synth_ball_position(
+                    t_s,
+                    speed_ms=speed_ms,
+                    launch_deg=launch_deg,
+                    tee_m=tee_m,
+                    layout=layout,
+                    tilt_deg=tilt_deg,
+                    ball_height_m=ball_height_m,
+                    lateral_m=lateral_m,
+                    accel_ms2=accel_ms2,
+                    gravity_ms2=gravity_ms2,
+                    horizontal_deg=horizontal_deg,
+                )
+                for rx in range(4):
+                    cube[slot, n_tx * loop + chirp, rx] = amp * synth_channel(
+                        positions[tx_name],
+                        positions[f"RX{rx + 1}"],
+                        ball,
+                        image_gain=image_gain,
+                        res=res,
+                        samples=samples,
+                        n_samples=n_samples,
+                    )
     cube += rng.standard_normal(cube.shape) * noise + 1j * rng.standard_normal(cube.shape) * noise
     return pack_dump(
         cube, n_tx=n_tx, trigger_frame=trigger_frame, version=3, frame_period_us=frame_period_us
@@ -192,7 +280,8 @@ def test_parse_header_rejects_future_dump_version():
 def test_parse_header_rejects_short_temperature_extension():
     raw = synth_shot()
     v5_header_only = bytearray(raw[: HEADER.size])
-    v5_header_only[4:6] = int(MAX_SUPPORTED_DUMP_VERSION).to_bytes(2, "little")
+    # Pinned to 7: this tests the v7 temperature extension, not the newest version.
+    v5_header_only[4:6] = (7).to_bytes(2, "little")
 
     with pytest.raises(ValueError, match="short temperature report extension"):
         parse_header(bytes(v5_header_only))
@@ -752,6 +841,35 @@ def test_notch_speed_ball_recovered(cal):
     assert shot.launch_angle_deg == pytest.approx(18.0, abs=2.5)
 
 
+def test_notch_spacing_follows_the_dump_loop_period():
+    """The burst-MTI notch comb is lambda / (2 x the same-TX loop period)."""
+    from openflight.iwr6843.shot import near_mti_notch, notch_spacing_ms
+
+    assert notch_spacing_ms(LOOP_PRI_S) == pytest.approx(LAM / (2 * LOOP_PRI_S))
+    assert notch_spacing_ms(TX2_LOOP_PERIOD_S) == pytest.approx(LAM / (2 * TX2_LOOP_PERIOD_S))
+    three_tx_notch = 2 * LAM / (2 * TX2_LOOP_PERIOD_S)  # ~35.8 m/s
+    assert near_mti_notch(three_tx_notch, loop_period_s=TX2_LOOP_PERIOD_S)
+    assert not near_mti_notch(three_tx_notch, loop_period_s=LOOP_PRI_S)
+    # 2 x 26.9 = 3 x 17.9 sits in both combs; 3 x 26.9 = 4.5 x 17.9 only in the 2-TX one
+    two_tx_notch = 3 * LAM / (2 * LOOP_PRI_S)  # ~80.6 m/s
+    assert near_mti_notch(two_tx_notch, loop_period_s=LOOP_PRI_S)
+    assert not near_mti_notch(two_tx_notch, loop_period_s=TX2_LOOP_PERIOD_S)
+
+
+def test_three_tx_notch_speed_ball_is_recovered_and_flown_far(cal):
+    """A 3-TX ball at the 135 us loop's second notch triggers the retry and the "far" policy."""
+    notch_v = 2 * LAM / (2 * TX2_LOOP_PERIOD_S)
+    raw = synth_shot(speed_ms=notch_v, n_tx=3, n_loops=12, noise=4.0)
+
+    shot = process_dump(raw, cal)
+
+    assert shot.geometry.loop_period_s == pytest.approx(TX2_LOOP_PERIOD_S)
+    assert shot.ball_found and shot.quality != "reject"
+    assert shot.notch_recovered
+    assert shot.track.speed_ms == pytest.approx(notch_v, rel=0.03)
+    assert shot.policy == "far"
+
+
 def test_policy_is_observable_keyed(cal):
     """Same club label, different speeds -> different policy."""
     slow = process_dump(synth_shot(speed_ms=45.0), cal, club="7Iron")
@@ -931,6 +1049,27 @@ def test_lcmf_v1_reports_rejected_track_quality(cal):
     assert result.status == "rejected_track_quality"
 
 
+def test_lcmf_v1_measures_on_a_reject_quality_track_and_labels_it(cal, monkeypatch):
+    """A launch from a poor track is shown, labelled; its range is never depth."""
+    raw = synth_shot(speed_ms=45.0, launch_deg=18.0, tee_m=1.5)
+    real = lcmf.process_dump
+
+    def poor_track(*args, **kwargs):
+        shot = real(*args, **kwargs)
+        shot.quality = "reject"
+        return shot
+
+    monkeypatch.setattr(lcmf, "process_dump", poor_track)
+
+    result = estimate_lcmf_v1(raw, cal, ball_speed_mph=100.7, club="9i")
+
+    assert result.status == "accepted_warning_track_quality"
+    assert result.accepted and result.angle_deg is not None
+    assert result.tracker_quality == "reject"
+    assert result.range_evidence is not None
+    assert result.range_evidence.status == "rejected_track_quality"
+
+
 def test_lcmf_v1_uses_tx2_effective_timing_on_three_tx_capture(cal):
     rng = np.random.default_rng(12)
     cube = (
@@ -957,7 +1096,7 @@ def test_lcmf_v1_uses_ops_speed_for_tdm_phase_compensation(cal, monkeypatch):
     ops_speed_ms = 37.0
     observed = {}
     original_cache = lcmf._snapshot_cache  # pylint: disable=protected-access
-    original_horizontal = lcmf._tx2_horizontal_proxy  # pylint: disable=protected-access
+    original_horizontal = lcmf._tx2_horizontal_motion  # pylint: disable=protected-access
 
     def cache_spy(*args, phase_velocity_ms=None, **kwargs):
         observed["vertical"] = phase_velocity_ms
@@ -968,7 +1107,7 @@ def test_lcmf_v1_uses_ops_speed_for_tdm_phase_compensation(cal, monkeypatch):
         return original_horizontal(*args, phase_velocity_ms=phase_velocity_ms, **kwargs)
 
     monkeypatch.setattr(lcmf, "_snapshot_cache", cache_spy)
-    monkeypatch.setattr(lcmf, "_tx2_horizontal_proxy", horizontal_spy)
+    monkeypatch.setattr(lcmf, "_tx2_horizontal_motion", horizontal_spy)
 
     estimate_lcmf_v1(
         raw,
@@ -1049,6 +1188,67 @@ def test_lcmf_v1_mti_uses_per_frame_capture_geometry(cal, monkeypatch):
 
     assert observed_geometry
     assert all(geometry is not None for geometry in observed_geometry)
+
+
+@pytest.mark.parametrize(
+    ("tee_m", "horizontal_deg", "launch_deg"),
+    [
+        (1.5, 0.0, 18.0),
+        (1.5, 5.0, 18.0),
+        (1.5, -5.0, 18.0),
+        (1.5, 10.0, 18.0),
+        (1.5, -10.0, 18.0),
+        (1.0, 10.0, 18.0),
+        (1.0, -5.0, 18.0),
+        (2.5, 10.0, 18.0),
+        (2.5, -5.0, 18.0),
+        # a wedge's climb cancels the averaged TX1/TX3 reference late in flight
+        (1.0, 0.0, 30.0),
+        (1.0, 10.0, 30.0),
+    ],
+)
+def test_hlcmf_measures_the_direction_of_motion_not_a_late_bearing(
+    tee_m, horizontal_deg, launch_deg
+):
+    cal = Calibration.identity()
+    cal.tilt_rad = np.radians(10.4)
+    cal.tee_range_m = tee_m
+    cal.tee_ball_height_m = RADAR_HEIGHT_M
+    cal.meta["radar_height_m"] = RADAR_HEIGHT_M
+    raw = synth_shot(
+        speed_ms=45.0,
+        launch_deg=launch_deg,
+        tee_m=tee_m,
+        horizontal_deg=horizontal_deg,
+        n_loops=12,
+        n_tx=3,
+        n_frames=18,
+        frame_period_us=4000,
+        trigger_frame=0,
+    )
+
+    result = estimate_lcmf_v1(raw, cal, ball_speed_mph=45.0 * 2.23694, club="9i")
+
+    assert result.accepted
+    assert result.horizontal_status == "hlcmf_v3_accepted"
+    assert result.to_dict()["horizontal_quality_basis"] == "motion_phase_residual"
+    assert result.horizontal_deg == pytest.approx(horizontal_deg, abs=0.5)
+    # the late-flight bearing on the same capture is biased
+    shot = process_dump(
+        project_tx_pair(raw, (0, 2)),
+        cal,
+        club="9i",
+        loop_period_s=TX2_LOOP_PERIOD_S,
+        tdm_tau_s=TX2_VERTICAL_TDM_TAU_S,
+        tdm_sign_policy="positive",
+    )
+    old_deg, _coherence, old_status = _tx2_horizontal_proxy(
+        raw, shot, tdm_sign=1, phase_velocity_ms=45.0
+    )
+    assert old_status == "hlcmf_v1_accepted"
+    if horizontal_deg:
+        assert abs(old_deg) < 0.75 * abs(horizontal_deg)
+        assert abs(result.horizontal_deg - horizontal_deg) < 0.25 * abs(old_deg - horizontal_deg)
 
 
 def test_tx2_horizontal_uses_tail_of_ball_track_not_fixed_ring_tail():
@@ -1142,6 +1342,50 @@ def test_horizontal_proxy_withholds_incoherent_frames(monkeypatch):
 
     angle_deg, coherence, status = _tx2_horizontal_proxy(raw, shot, tdm_sign=1)
 
-    assert angle_deg is None
+    assert angle_deg is not None and math.isfinite(angle_deg)
     assert coherence is not None and coherence < HORIZONTAL_COHERENCE_MIN
     assert status == "hlcmf_v1_low_coherence"
+
+
+def test_impossible_alternating_bearings_withhold_horizontal_geometry(monkeypatch):
+    """Alternating boresight/endfire samples do not define a forward launch."""
+    n_frames, n_loops, n_tx, n_rx, n_bins = 12, 10, 3, 4, 80
+    cube = np.zeros((n_frames, n_loops * n_tx, n_rx, n_bins), dtype=complex)
+    raw = pack_dump(
+        cube,
+        n_tx=3,
+        version=3,
+        frame_period_us=6000,
+        sample_fmt=SAMPLE_RANGE_FFT_IQ16,
+        range_bin_start=20,
+    )
+    track = BallTrack(
+        speed_ms=45.0,
+        slope_bins=900.0,
+        intercept_bins=31.0,
+        rms_bins=0.2,
+        n_inliers=80,
+        t_first=0.0,
+        t_last=0.067,
+        low_confidence=False,
+    )
+    shot = ShotMeasurement(geometry=None, ball_found=True, track=track)
+
+    def alternating_frame_phases(_mti, frame, *_args, **_kwargs):
+        phase = 0.0 if frame % 2 == 0 else np.pi
+        return phase, phase, 1.0
+
+    monkeypatch.setattr(lcmf.doa, "tx2_reference_phases_at", alternating_frame_phases)
+
+    angle_deg, coherence, status = lcmf._tx2_horizontal_motion(  # pylint: disable=protected-access
+        raw,
+        shot,
+        Calibration.identity(),
+        tdm_sign=1,
+        vertical_launch_deg=18.0,
+        tee_position_m=(1.5, 0.0, 0.0),
+    )
+
+    assert angle_deg is None
+    assert coherence is None
+    assert status == "hlcmf_v3_geometry_unresolved"

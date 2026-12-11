@@ -1,10 +1,16 @@
 import { test } from '@playwright/test';
 import {
+  drawnAt,
   expect,
   gotoApp,
   KIOSK_VIEWPORTS,
+  mockSetupAndPreview,
   resetSession,
+  SET_UP,
   setClub,
+  setHanded,
+  setUpSnapshot,
+  notSetUpSnapshot,
   simulateShot,
   waitForEvent,
   withControlSocket,
@@ -46,7 +52,7 @@ test('stays usable when websocket upgrade fails and socket.io falls back to poll
   await page.getByLabel('Close status').click();
   await expect(statusMenu).toBeHidden();
 
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await page.getByLabel('Server connected').click();
   await expect(page.getByRole('dialog', { name: 'System status' })).toBeVisible();
 });
@@ -64,7 +70,7 @@ test('supports club selection choose and dismiss flows against mock backend', as
     await simulateShot(socket);
   });
 
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(1);
   await expect(page.getByText('7-iron')).toBeVisible();
 
@@ -154,7 +160,7 @@ test('switches between primary navigation views', async ({ page }) => {
 
   await expect(page.locator('.panel-footer__units')).toHaveText('mph / yds');
   await expect(page.locator('.panel-footer__count')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Shots' })).toContainText('2');
+  await expect(page.getByRole('button', { name: /^Shots/ })).toContainText('2');
 
   await page.getByRole('button', { name: 'Profiles' }).click();
   await expect(page.getByRole('region', { name: 'Profiles' })).toBeVisible();
@@ -171,7 +177,7 @@ test('switches between primary navigation views', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Simulate shot' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Change club' })).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(2);
   await expect(page.getByText('7-iron')).toBeVisible();
   await expect(page.locator('.panel-footer__units')).toHaveText('mph / yds');
@@ -251,7 +257,7 @@ test('does not allow deleting a profile that still has shots', async ({ page }) 
 
   await expect(page.locator('.profiles-panel__card').filter({ hasText: 'Alex' })).toBeVisible();
   await page.locator('.profiles-panel__card').filter({ hasText: 'Alex' }).click();
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(1);
   await expect(page.locator('.shots-panel__profile-name')).toHaveText('Alex');
 });
@@ -297,7 +303,7 @@ test('confirms before clearing and only removes that profile, then returns to Li
 
   await page.getByRole('button', { name: 'Profiles' }).click();
   await page.locator('.profiles-panel__card').filter({ hasText: 'Profile 1' }).click();
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(1);
 });
 
@@ -356,7 +362,7 @@ test('clear-session confirmation is a centered overlay at 800×480', async ({ pa
   await expect(dialog).toHaveCount(0);
   await expect(page.locator('.panel-header__title')).toHaveText('Stats');
 
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(1);
 });
 
@@ -446,7 +452,7 @@ test('renaming a profile keeps its shots', async ({ page }) => {
   await expect(page.locator('.profiles-panel__card').filter({ hasText: 'Rnage' })).toHaveCount(0);
 
   await renamedCard.click();
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
   await expect(page.locator('.shots-panel__row')).toHaveCount(1);
   await expect(page.locator('.shots-panel__profile-name')).toHaveText('Range');
 });
@@ -462,7 +468,7 @@ test('scrolls the shots list by dragging on a row', async ({ page }) => {
 
   await gotoApp(page);
   await dismissPicker(page);
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
 
   const list = page.getByRole('region', { name: 'Recorded shots' });
   await expect(list.locator('.shots-panel__row')).toHaveCount(16);
@@ -519,7 +525,7 @@ test('expands a shot row to reveal its validation fields', async ({ page }) => {
 
   await gotoApp(page);
   await dismissPicker(page);
-  await page.getByRole('button', { name: 'Shots' }).click();
+  await page.getByRole('button', { name: /^Shots/ }).click();
 
   // 7b's row has no room for the fields inline, so they live behind a tap.
   await expect(page.locator('.shots-panel__validation')).toHaveCount(0);
@@ -541,7 +547,7 @@ test.describe('shots list on a touchscreen', () => {
 
     await gotoApp(page);
     await dismissPicker(page);
-    await page.getByRole('button', { name: 'Shots' }).click();
+    await page.getByRole('button', { name: /^Shots/ }).click();
 
     await expect(page.locator('.shots-panel__validation')).toHaveCount(0);
     await page.locator('.shots-panel__row-main').first().tap();
@@ -648,9 +654,8 @@ test('unit toggle in the menu sheet updates displayed units', async ({ page }) =
   await dismissPicker(page);
 
   await expect(page.locator('.metric-card--selected .metric-card__unit')).toHaveText('mph');
-  await expect(page.locator('.metric-card').filter({ hasText: 'Carry' }).locator('.metric-card__unit')).toHaveText(
-    'yds'
-  );
+  // Mock shots carry no flight model, so Carry stays blank; the speed unit is what the toggle can show.
+  await expect(page.locator('.metric-card').filter({ hasText: 'Carry' }).locator('.metric-card__unit')).toHaveCount(0);
 
   const imperialSpeed = await page.locator('.metric-card--selected .metric-card__value').textContent();
 
@@ -659,7 +664,6 @@ test('unit toggle in the menu sheet updates displayed units', async ({ page }) =
   await page.getByRole('button', { name: 'Close menu' }).click();
 
   await expect(page.locator('.metric-card--selected .metric-card__unit')).toHaveText('km/h');
-  await expect(page.locator('.metric-card').filter({ hasText: 'Carry' }).locator('.metric-card__unit')).toHaveText('m');
   await expect(page.locator('.metric-card--selected .metric-card__value')).not.toHaveText(imperialSpeed ?? '');
 
   // Teaching-pro preset: speed back in mph, carry stays in meters.
@@ -705,4 +709,62 @@ test('tabbing to a menu segmented control shows a real keyboard focus ring, not 
 
   // The individual button's own outline stays suppressed — no double ring.
   await expect(metricButton).toHaveCSS('outline-style', 'none');
+});
+
+const CAMERA_PICTURE = '.camera-feed__stream .setup-picture';
+
+for (const size of [
+  { width: 1024, height: 600 },
+  { width: 800, height: 480 },
+]) {
+  for (const hand of ['RH', 'LH'] as const) {
+    test.describe(`camera tab at ${size.width}x${size.height} ${hand}`, () => {
+      test.use({ viewport: size, hasTouch: true });
+
+      test('draws the confirmed box where the setup put it, not a fixed crosshair', async ({ page }) => {
+        await mockSetupAndPreview(page, setUpSnapshot());
+        await gotoApp(page);
+        await dismissPicker(page);
+        await setHanded(page, hand);
+        await page.getByRole('button', { name: 'Camera' }).click();
+
+        const outline = page.locator(`${CAMERA_PICTURE} .setup-picture__box`);
+        await expect(outline).toBeVisible();
+        await expect(page.locator('.camera-feed__crosshair, .camera-feed__center-cross')).toHaveCount(0);
+        await expect(page.getByText('Confirmed on the Setup tab')).toBeVisible();
+        // the drawn polygon is the outline the user confirmed, vertex by vertex
+        const svg = (await page.locator(`${CAMERA_PICTURE} .setup-picture__overlay`).boundingBox())!;
+        const points = (await outline.getAttribute('points'))!.split(' ').map((pair) => pair.split(',').map(Number));
+        expect(points).toHaveLength(SET_UP.outline.length);
+        for (const [index, px] of SET_UP.outline.entries()) {
+          const [x, y] = await drawnAt(page, CAMERA_PICTURE, px, hand);
+          expect(Math.abs(svg.x + points[index][0] - x)).toBeLessThan(1);
+          expect(Math.abs(svg.y + points[index][1] - y)).toBeLessThan(1);
+        }
+        // the shape's own geometry: Playwright's box for an SVG shape takes in its stroke
+        const ball = await page
+          .locator(`${CAMERA_PICTURE} .setup-picture__ball`)
+          .evaluate((node) => node.getBoundingClientRect().toJSON());
+        const [bx, by] = await drawnAt(page, CAMERA_PICTURE, SET_UP.ball, hand);
+        expect(Math.abs(ball.x + ball.width / 2 - bx)).toBeLessThan(2);
+        expect(Math.abs(ball.y + ball.height / 2 - by)).toBeLessThan(2);
+      });
+    });
+  }
+}
+
+test('with no box or aim set, the camera and live views draw nothing on the picture', async ({ page }) => {
+  await mockSetupAndPreview(page, notSetUpSnapshot());
+  await page.setViewportSize({ width: 800, height: 480 });
+  await gotoApp(page);
+  await dismissPicker(page);
+
+  await expect(page.locator('.live-panel__target')).toHaveText(/Target line not set/);
+  await expect(page.getByRole('button', { name: 'Finish setup' })).toBeVisible();
+  await expect(page.locator('.live-panel__target-button')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Camera' }).click();
+  await expect(page.locator('.camera-feed__stream img')).toBeVisible();
+  await expect(page.getByText('Not set: confirm the ball in the box on the Setup tab')).toBeVisible();
+  await expect(page.locator('.setup-picture__overlay')).toHaveCount(0);
+  await expect(page.locator('.camera-feed__crosshair, .camera-feed__center-cross')).toHaveCount(0);
 });

@@ -128,13 +128,20 @@ def _two_ray_solve(snapshot: np.ndarray, x_m: float, radar_height_m: float,
             float(p_b / (p_a + p_b + 1e-12)))
 
 
-def fit_two_ray(snap_points: list[tuple[float, float, np.ndarray]],
-                cal: Calibration, *, radar_height_m: float | None = None,
-                grid_step_m: float = 0.01, min_points: int = 6,
-                min_explained: float = 0.70, weighted: bool = True,
-                dominance: bool = False, th_gate_rad: float | None = None,
-                x_max_m: float | None = None,
-                anchor_tee: bool = False) -> TrajectoryFit | None:
+def fit_two_ray(
+    snap_points: list[tuple[float, float, np.ndarray]],
+    cal: Calibration,
+    *,
+    radar_height_m: float | None = None,
+    grid_step_m: float = 0.01,
+    min_points: int = 6,
+    min_explained: float = 0.70,
+    weighted: bool = True,
+    dominance: bool = False,
+    th_gate_rad: float | None = None,
+    x_max_m: float | None = None,
+    anchor_tee: bool = False,
+) -> TrajectoryFit | None:
     """Two-ray trajectory: per-snapshot height solve, then a line fit.
 
     ``snap_points`` is [(t_s, range_m, calibrated 8-el snapshot), ...] from
@@ -151,7 +158,7 @@ def fit_two_ray(snap_points: list[tuple[float, float, np.ndarray]],
     the line through the tee (exact in floor coordinates).
     """
     if radar_height_m is None:
-        radar_height_m = float(cal.meta.get("radar_height_m", 0.152))
+        radar_height_m = cal.radar_height_m
     grid = np.arange(-0.02, 1.30, grid_step_m)
     xs: list[float] = []
     hs: list[float] = []

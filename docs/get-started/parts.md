@@ -138,6 +138,20 @@ tilt when the rig is placed on uneven ground.
 See the **[LIS3DH Inclinometer Setup Guide](../build/inclinometer.md)** for wiring,
 mounting, calibration, startup flags, and troubleshooting.
 
+### Optional Air-Density Sensor
+
+A BME280 on the same I2C bus measures temperature, station pressure and humidity,
+so the raw flight flies in the air the ball was hit in instead of ISA sea-level
+air. The kiosk finds it at startup; nothing to switch on.
+
+| Part | Description | Link | ~Price |
+|------|-------------|------|--------|
+| **Adafruit BME280 breakout** | Temperature, pressure and humidity over I2C, STEMMA QT connectors. Not a BMP280: it has no humidity sensor and is refused | [Adafruit product 2652](https://www.adafruit.com/product/2652) | $15 |
+| **Qwiic-to-Dupont cable (single)** | The same 150 mm cable as the inclinometer's (SparkFun CAB-17261) | [Mouser](https://www.mouser.com/ProductDetail/SparkFun-Electronics/CAB-17261?qs=DRkmTr78QAQLJE%2FDhtP97Q%3D%3D) | ~$2 |
+
+See the **[BME280 Air-Density Sensor guide](../build/air-sensor.md)** for wiring,
+placement and verification.
+
 ---
 
 ## Angle Radar (K-LD7) — DEPRECATED
@@ -297,7 +311,7 @@ the running total tells you what it costs to stop there.
 | Accessories | Active cooler, microSD | $18 |
 | Power | [Route 1](power.md#route-1-the-official-27-w-usb-c-supply), the official 27 W supply, whose cable is captive | $14 |
 | Enclosure | Printed parts, plus heat-set inserts and screws | $52 |
-| **Base build** | a working unit: ball speed, club speed, smash factor, spin, estimated carry | **~$545** |
+| **Base build** | a working unit: ball speed, club speed, smash factor, spin (no carry or launch angle without an angle radar) | **~$545** |
 
 The enclosure is in here rather than under Optional because you need one
 whichever radars you fit. Nothing measures repeatably until the boards are
@@ -325,6 +339,7 @@ Independent of each other; add the ones you want.
 | Add | What it buys | ~Price |
 |---|---|---|
 | Inclinometer | LIS3DH and its Qwiic-to-Dupont cable, so the rig can sit on uneven ground | $15 |
+| Air-density sensor | BME280 and its Qwiic-to-Dupont cable, so the raw flight uses the measured air | $17 |
 | Camera | InnoMaker OV9281, experimental vision work only | $30 |
 | RTC battery | correct log times offline (rechargeable only) | $5 |
 | **Battery power, [X1202](power.md#route-2-the-geekworm-x1202-x1206-ups-hat)** | HAT $48, four 18650s $24, 12 V adapter $15, panel DC jack $8, the lead into the board $2-3, and a 12 mm button with leads $6 — $104 in all. It **replaces** the $14 supply in step 1, so the net add is | **+$90** |
@@ -368,8 +383,10 @@ changes: the X1206 V2.0 carries its four 21700 holders on the board, uses the
 same power-button header, and takes the same 12 V adapter.
 
 OpenFlight works without any angle radar: you get ball speed, club speed, smash
-factor, spin rate, and estimated carry. The angle radar adds measured launch
-angle (vertical and horizontal) and is what club path is derived from.
+factor and spin rate. Carry, launch angle and spin axis are shown as not
+measured: nothing is filled in from tables. The angle radar adds measured launch
+angle (vertical and horizontal), from which carry is flown, and is what club path
+is derived from.
 
 If you are building new, buy the **IWR6843**, not the K-LD7s. It costs a little
 more than the two K-LD7s plus their FTDI adapters ($172 vs $140) and replaces

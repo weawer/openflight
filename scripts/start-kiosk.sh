@@ -21,6 +21,11 @@ BROWSER_PGID=""
 BROWSER_LAUNCHED=false
 FORCE_SHUTDOWN=false
 SERVER_ARGS=()
+# --no-browser (or OPENFLIGHT_NO_BROWSER=1): the tester page opens the kiosk UI itself.
+case "${OPENFLIGHT_NO_BROWSER:-}" in
+    1|true|yes) NO_BROWSER=true ;;
+    *) NO_BROWSER=false ;;
+esac
 
 log() { printf '[OpenFlight] %s\n' "$1"; }
 warn() { printf '[OpenFlight] WARNING: %s\n' "$1"; }
@@ -49,12 +54,23 @@ resolve_buffer_split() {
 # otherwise passed through unchanged, so the server remains the CLI owner.
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --normal-native)
+            require_value "$@"
+            SERVER_ARGS+=(--normal-native-package "$2"
+                --normal-native-control "$STARTUP_LOG_PATH/normal-native-$(date +%Y%m%dT%H%M%S)-$$"
+                --trigger hardware --iwr6843 --camera-capture)
+            shift 2
+            ;;
         --dry-run)
             DRY_RUN=true
             shift
             ;;
         --startup-splash)
             STARTUP_SPLASH=true
+            shift
+            ;;
+        --no-browser)
+            NO_BROWSER=true
             shift
             ;;
         --startup-splash-port)
@@ -126,6 +142,42 @@ normalize_mock_swing_speed() {
 
 normalize_mock_swing_speed
 
+# OPENFLIGHT_OPS_PORT sets the OPS243 port for openflight.service; --radar-port/--ops-port wins.
+has_radar_port=false
+for argument in "${SERVER_ARGS[@]}"; do
+    case "$argument" in
+        --port|--port=*) has_radar_port=true ;;
+    esac
+done
+if [ "$has_radar_port" = false ] && [ -n "${OPENFLIGHT_OPS_PORT:-}" ]; then
+    SERVER_ARGS+=(--port "$OPENFLIGHT_OPS_PORT")
+fi
+
+# The swing server refuses --iwr6843 without a rig file; default to the v3 enclosure.
+DEFAULT_RIG_GEOMETRY="$PROJECT_DIR/config/enclosure_v3_rig_geometry.json"
+has_rig_geometry=false
+for argument in "${SERVER_ARGS[@]}"; do
+    case "$argument" in
+        --rig-geometry|--rig-geometry=*) has_rig_geometry=true ;;
+    esac
+done
+if [ "$has_rig_geometry" = false ]; then
+    SERVER_ARGS+=(--rig-geometry "$DEFAULT_RIG_GEOMETRY")
+fi
+
+# The 6 mm lens's per-mode calibrated camera; a mode without a pair, or an absent
+# directory, stays on the nominal camera (the server labels it, never refuses).
+DEFAULT_CAMERA_CALIBRATION_DIR="$PROJECT_DIR/config/camera-calibration/6mm"
+has_camera_calibration_dir=false
+for argument in "${SERVER_ARGS[@]}"; do
+    case "$argument" in
+        --camera-calibration-dir|--camera-calibration-dir=*) has_camera_calibration_dir=true ;;
+    esac
+done
+if [ "$has_camera_calibration_dir" = false ]; then
+    SERVER_ARGS+=(--camera-calibration-dir "$DEFAULT_CAMERA_CALIBRATION_DIR")
+fi
+
 if [ "$STARTUP_SPLASH" = true ]; then
     STARTUP_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/openflight-startup-splash-${WEB_PORT}-$$"
     STARTUP_STATUS_FILE="$STARTUP_RUNTIME_DIR/status.json"
@@ -135,9 +187,46 @@ fi
 
 SERVER_CMD=(openflight-server --web-port "$WEB_PORT" "${SERVER_ARGS[@]}")
 
+# The value after a server option, or empty (the last one wins, as in argparse).
+server_arg_value() {
+    local wanted="$1"
+    local value=""
+    local index
+    for index in "${!SERVER_ARGS[@]}"; do
+        case "${SERVER_ARGS[$index]}" in
+            "$wanted") value="${SERVER_ARGS[$((index + 1))]:-}" ;;
+            "$wanted="*) value="${SERVER_ARGS[$index]#"$wanted="}" ;;
+        esac
+    done
+    printf '%s' "$value"
+}
+
+# Where the kiosk window may navigate: the kiosk UI and, on a kiosk the tester
+# started (--tester-setup-required), the tester page its Tester button goes back
+# to (default port 8765, as tester_hooks.py). Electron refuses every other origin.
+KIOSK_BROWSER_ORIGINS="http://$HOST:$WEB_PORT"
+if has_server_arg --tester-setup-required; then
+    TESTER_CONTROL_PORT="$(server_arg_value --tester-control-port)"
+    KIOSK_BROWSER_ORIGINS+=" http://$HOST:${TESTER_CONTROL_PORT:-8765}"
+fi
+
+maybe_launch_kiosk_browser() {
+    if [ "$NO_BROWSER" = true ]; then
+        log "No kiosk browser (--no-browser): the kiosk UI is at $1"
+        return 0
+    fi
+    launch_kiosk_browser "$1" "$KIOSK_BROWSER_ORIGINS"
+}
+
 if [ "$DRY_RUN" = true ]; then
     printf '%q ' "${SERVER_CMD[@]}"
     printf '\n'
+    if [ "$NO_BROWSER" = true ]; then
+        printf 'kiosk browser: off\n' >&2
+    else
+        printf 'kiosk browser: on\n' >&2
+    fi
+    printf 'kiosk browser origins: %s\n' "$KIOSK_BROWSER_ORIGINS" >&2
     exit 0
 fi
 
@@ -165,9 +254,14 @@ shutdown_server() {
     if [ "$FORCE_SHUTDOWN" != true ]; then
         log "Requesting graceful hardware shutdown..."
         if curl -fsS --max-time 2 -X POST "http://$HOST:$WEB_PORT/api/shutdown" >/dev/null 2>&1; then
-            wait_for_server_exit 80 && return 0
+            # Native-sync packages finalize their evidence on shutdown: 60 s, not 20.
+            shutdown_polls=80
+            if has_server_arg --tester-native-sync-package || has_server_arg --normal-native-package; then
+                shutdown_polls=240
+            fi
+            wait_for_server_exit "$shutdown_polls" && return 0
             if [ "$FORCE_SHUTDOWN" != true ]; then
-                warn "Server did not complete graceful shutdown within 20 seconds"
+                warn "Server did not complete graceful shutdown within $((shutdown_polls / 4)) seconds"
             fi
         fi
     fi
@@ -302,7 +396,7 @@ start_startup_splash() {
 
     for _ in {1..20}; do
         if curl -fsS --max-time 1 "$splash_url" >/dev/null 2>&1; then
-            launch_kiosk_browser "$splash_url" || true
+            maybe_launch_kiosk_browser "$splash_url" || true
             return 0
         fi
         kill -0 "$SPLASH_PID" 2>/dev/null || break
@@ -310,6 +404,15 @@ start_startup_splash() {
     done
     warn "Startup splash failed to start; continuing with normal browser launch"
     stop_startup_splash_server
+}
+
+# Under systemd stderr is the journal; INVOCATION_ID alone also marks desktop autostart.
+explain_service_failure() {
+    [ -n "${INVOCATION_ID:-}" ] || return 0
+    grep -qs '/openflight\.service$' "/proc/$$/cgroup" || return 0
+    error "Running as openflight.service: systemd stops retrying after repeated failures (StartLimitBurst)."
+    error "  After fixing the cause: sudo systemctl reset-failed openflight.service && sudo systemctl start openflight.service"
+    error "  To turn autostart off (e.g. on a unit used with the tester): sudo systemctl disable --now openflight.service"
 }
 
 show_startup_failure() {
@@ -321,6 +424,7 @@ show_startup_failure() {
 
     error "$message"
     error "$recovery"
+    explain_service_failure
     if [ -n "$STARTUP_STATUS_FILE" ] && [ -f "$STARTUP_STATUS_FILE" ]; then
         local status_args=(
             fail "$STARTUP_STATUS_FILE"
@@ -372,6 +476,8 @@ cd "$PROJECT_DIR"
 acquire_instance_lock
 # shellcheck source=ensure-kiosk-ui.sh
 source "$SCRIPT_DIR/ensure-kiosk-ui.sh"
+# shellcheck source=pi-python-env.sh
+source "$SCRIPT_DIR/pi-python-env.sh"
 ensure_kiosk_ui
 
 trap 'cleanup $?' EXIT
@@ -388,14 +494,24 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 UV_SYNC_ARGS=(--quiet)
-if has_camera_arg; then
-    export UV_PYTHON=/usr/bin/python3
-    if [ ! -x .venv/bin/python ] || ! .venv/bin/python -c 'import picamera2' >/dev/null 2>&1; then
-        uv venv --clear --system-site-packages --python /usr/bin/python3 || show_startup_failure \
-            "server" \
-            "OpenFlight preparation failed" \
-            "Camera environment preparation failed. Check the terminal log, then relaunch OpenFlight."
+if { has_server_arg --tester-native-sync-package || has_server_arg --normal-native-package; } && [ "${OPENFLIGHT_UV_RUN_ARGS:-}" = "--no-sync" ]; then
+    if [ -z "${UV_PROJECT_ENVIRONMENT:-}" ] || [ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]; then
+        show_startup_failure "server" "Existing test environment unavailable" "Set UV_PROJECT_ENVIRONMENT to the tested camera environment."
     fi
+    uv run --no-sync python -c 'import picamera2, numpy, scipy, flask_socketio, serial' || \
+        show_startup_failure "server" "Existing test environment incomplete" "The selected environment cannot import the required camera and fusion packages."
+else
+# One interpreter on the Pi: camera starts, or units whose venv sees system site
+# packages or whose system Python has picamera2, use /usr/bin/python3.
+if has_camera_arg || use_pi_system_python; then
+    ensure_system_python_venv || show_startup_failure \
+        "server" \
+        "OpenFlight preparation failed" \
+        "Camera environment preparation failed. Check the terminal log, then relaunch OpenFlight."
+    # keep the packages the tester installed into the shared venv
+    UV_SYNC_ARGS+=(--inexact)
+fi
+if has_camera_arg; then
     UV_SYNC_ARGS+=(--extra camera)
 fi
 if has_server_arg --ble; then
@@ -405,6 +521,7 @@ uv sync "${UV_SYNC_ARGS[@]}" || show_startup_failure \
     "server" \
     "OpenFlight preparation failed" \
     "Dependency preparation failed. Check the terminal log, then relaunch OpenFlight."
+fi
 
 configure_kld7_latency
 
@@ -418,7 +535,9 @@ uv run "${UV_RUN_ARGS[@]}" "${SERVER_CMD[@]}" &
 SERVER_PID=$!
 
 log "Waiting for server to start..."
-for _ in {1..30}; do
+startup_polls=30
+if has_server_arg --tester-native-sync-package || has_server_arg --normal-native-package; then startup_polls=3600; fi
+for ((attempt=0; attempt<startup_polls; attempt++)); do
     curl -fsS "http://$HOST:$WEB_PORT" >/dev/null 2>&1 && break
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.5
@@ -448,7 +567,7 @@ if [ -n "$STARTUP_STATUS_FILE" ]; then
 fi
 
 if [ "$BROWSER_LAUNCHED" != true ]; then
-    launch_kiosk_browser "http://$HOST:$WEB_PORT" || true
+    maybe_launch_kiosk_browser "http://$HOST:$WEB_PORT" || true
 else
     log "Startup splash will continue to OpenFlight"
 fi

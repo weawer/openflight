@@ -64,7 +64,9 @@ class SlowRadar:
         with self.lock:
             return [name for name, _ in self.events]
 
-    def wait_for_hardware_trigger(self, timeout, cancel_event=None, on_first_byte=None):
+    def wait_for_hardware_trigger(
+        self, timeout, cancel_event=None, on_first_byte=None, gate_edge_time=None
+    ):
         self._log("wait")
         return self.response
 
@@ -85,7 +87,7 @@ def _swing():
 
 def test_accepted_capture_is_returned_before_clock_sync_and_rearm_finish():
     radar = SlowRadar(_dump_response(*_swing()))
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     started = time.monotonic()
     capture = trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     elapsed = time.monotonic() - started
@@ -100,7 +102,7 @@ def test_accepted_capture_is_returned_before_clock_sync_and_rearm_finish():
 
 def test_next_wait_starts_only_after_rearm():
     radar = SlowRadar(_dump_response(*_swing()))
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     processor = RollingBufferProcessor()
     trigger.wait_for_trigger(radar, processor, timeout=1.0)
     trigger.wait_for_trigger(radar, processor, timeout=1.0)
@@ -112,7 +114,7 @@ def test_next_wait_starts_only_after_rearm():
 
 def test_capture_is_not_mutated_by_the_helper_thread():
     radar = SlowRadar(_dump_response(*_swing()), first_byte=time.time())
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     capture = trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     before = (capture.trigger_timestamp, capture.trigger_timestamp_source)
     trigger.finish_housekeeping()
@@ -123,7 +125,7 @@ def test_fresh_previous_clock_sync_times_the_shot_immediately():
     now = time.time()
     radar = SlowRadar(_dump_response(*_swing()), first_byte=now)
     radar.last_clock_sync = _valid_sync(2000.0, now - 5.0)  # 5 s old: still trusted
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     capture = trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     trigger.finish_housekeeping()
     assert capture.trigger_timestamp_source == "ops_clock_sync"
@@ -134,7 +136,7 @@ def test_without_a_fresh_sync_the_first_byte_time_is_corrected_by_the_learned_bi
     now = time.time()
     # Shot 1 has no previous sync: first-byte timing; its helper learns the bias.
     radar = SlowRadar(_dump_response(*_swing()), first_byte=now, sync_offset_s=0.0)
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     first = trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     assert first.trigger_timestamp_source == "first_byte"
     trigger.finish_housekeeping()
@@ -152,7 +154,7 @@ def test_without_a_fresh_sync_the_first_byte_time_is_corrected_by_the_learned_bi
 
 def test_cancel_while_housekeeping_returns_promptly():
     radar = SlowRadar(_dump_response(*_swing()))
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     processor = RollingBufferProcessor()
     trigger.wait_for_trigger(radar, processor, timeout=1.0)
     cancel = threading.Event()
@@ -165,7 +167,7 @@ def test_cancel_while_housekeeping_returns_promptly():
 
 def test_finish_housekeeping_times_out_while_the_helper_is_busy():
     radar = SlowRadar(_dump_response(*_swing()))
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     assert trigger.finish_housekeeping(timeout_s=0.05) is False
     assert trigger.finish_housekeeping(timeout_s=5.0) is True
@@ -190,7 +192,7 @@ def test_failed_rearm_surfaces_on_the_next_wait():
             raise OSError("serial write failed")
 
     radar = FailingRearm(_dump_response(*_swing()))
-    trigger = SoundTrigger()
+    trigger = SoundTrigger(sync_current_capture=False)
     trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)
     try:
         trigger.wait_for_trigger(radar, RollingBufferProcessor(), timeout=1.0)

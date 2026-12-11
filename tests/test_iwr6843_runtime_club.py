@@ -12,6 +12,9 @@ from openflight.iwr6843.lcmf import LCMFResult
 from openflight.iwr6843.recovery import RecoveryCandidate
 from openflight.iwr6843.runtime import IWR6843Runtime
 from openflight.iwr6843.tracking import BallTrack
+from openflight.iwr6843.lcmf import BallRangeEvidence, LCMFResult
+from openflight.iwr6843.runtime import IWR6843Runtime, camera_horizontal_input
+from openflight.iwr6843.tracking import BallTrack, accepted_range_evidence
 
 
 @pytest.fixture(autouse=True)
@@ -340,8 +343,10 @@ def test_azimuth_offset_corrects_horizontal_launch():
             club_speed_mph=None,
         )
 
+    # the horizontal offset is added (+ = boresight right of target line)
     assert result.measurement.horizontal_deg == pytest.approx(0.3)
     assert result.measurement.horizontal_raw_deg == pytest.approx(3.3)
+    assert result.measurement.horizontal_frame == "target_line"
 
 
 def test_lcmf_receives_the_configured_horizontal_phase_reference():
@@ -419,6 +424,7 @@ def test_no_club_speed_skips_the_estimate():
 
 def test_per_shot_tilt_uses_a_calibration_copy_without_mutating_runtime():
     calibration = Calibration.identity()
+    calibration.tee_range_m = 1.575
     runtime = IWR6843Runtime(
         capture_monitor=FakeMonitor(),
         calibration=calibration,
@@ -441,41 +447,21 @@ def test_per_shot_tilt_uses_a_calibration_copy_without_mutating_runtime():
     assert seen["calibration"] is not calibration
     assert math.degrees(seen["calibration"].tilt_rad) == pytest.approx(13.5)
     assert calibration.tilt_rad == 0.0
+    assert seen["calibration"].roll_rad == 0.0
 
-
-def test_recovered_ball_impact_anchor_is_used_for_club_range_search():
-    """A rejected vertical angle may still anchor experimental club delivery."""
-    seen = {}
-    runtime = _runtime()
-    runtime.recovery_observations = [
-        (1.0, 0.016, 0.040),
-        (1.01, 0.017, 0.041),
-        (0.99, 0.015, 0.039),
-    ]
-    measurement = LCMFResult(status="rejected_track_quality", impact_t_s=None)
-
-    def fake_club(_raw, _cal, **kwargs):
-        seen.update(kwargs)
-        return ClubPathResult(status="rejected_phase_span")
-
-    candidate = type("Candidate", (), {"impact_s": 0.019})()
-    with (
-        patch("openflight.iwr6843.runtime.estimate_lcmf_v1", return_value=measurement),
-        patch("openflight.iwr6843.runtime.RecoveryPrior.fit"),
-        patch("openflight.iwr6843.runtime.find_recovery_candidates", return_value=[candidate]),
-        patch("openflight.iwr6843.runtime.select_recovery_candidate", return_value=candidate),
-        patch("openflight.iwr6843.runtime.estimate_club_path", side_effect=fake_club),
-    ):
-        result = runtime.process_shot(
+    with patch("openflight.iwr6843.runtime.estimate_lcmf_v1", side_effect=fake_lcmf):
+        runtime.process_shot(
             impact_timestamp=1.0,
             ball_speed_mph=100.0,
-            club="9i",
-            club_speed_mph=74.0,
+            club="7i",
+            tilt_deg=13.5,
+            roll_deg=-2.5,
         )
 
-    assert result.club_path is not None
-    assert seen["impact_t_s"] == pytest.approx(0.017)
-    assert "recovered_impact" in result.club_path.status
+    assert math.degrees(seen["calibration"].roll_rad) == pytest.approx(-2.5)
+    assert calibration.roll_rad == 0.0
+
+
 
 
 def test_ball_estimate_receives_the_configured_tdm_sign_policy():
@@ -538,8 +524,10 @@ def test_azimuth_offset_corrects_horizontal_ball_launch():
             club="9i",
         )
 
+    # the horizontal offset is added (+ = boresight right of target line)
     assert result.measurement.horizontal_deg == pytest.approx(0.3)
     assert result.measurement.horizontal_raw_deg == pytest.approx(3.3)
+    assert result.measurement.horizontal_frame == "target_line"
 
 
 def test_sparse_noise_floor_reaches_the_prepared_capture():
@@ -608,3 +596,80 @@ def test_onboard_only_capture_skips_the_host_pipeline_and_keeps_the_result():
     lcmf.assert_not_called()
     assert shot_result.measurement is None and shot_result.club_path is None
     assert shot_result.onboard is result
+
+
+@pytest.mark.parametrize("single_channel", [True, False])
+def test_ops_guided_conflicting_angles_do_not_become_launch_depth_or_club_timing(single_channel):
+    baseline = LCMFResult(status="accepted", angle_deg=33.3, track_speed_mph=60.0)
+    candidates = [_candidate(100.0), _candidate(102.0)]
+    recoveries = [
+        LCMFResult(
+            status="accepted_low_confidence_recovery",
+            angle_deg=angle,
+            raw_angle_deg=angle,
+            track_speed_mph=candidate.track.speed_mph,
+            n_frames=7,
+            single_channel=single_channel,
+            horizontal_deg=4.0,
+            horizontal_confidence=0.95,
+            horizontal_status="hlcmf_v3_accepted",
+            tdm_sign_used=1,
+            impact_t_s=candidate.impact_s,
+            range_evidence=BallRangeEvidence(
+                candidate.track, SimpleNamespace(), candidate.impact_s
+            ),
+        )
+        for angle, candidate in zip((13.8, 39.1), candidates)
+    ]
+
+    with (
+        patch("openflight.iwr6843.runtime.estimate_lcmf_v1", side_effect=[baseline, *recoveries]),
+        patch("openflight.iwr6843.runtime.find_recovery_candidates", return_value=candidates),
+        patch("openflight.iwr6843.runtime.estimate_club_path", return_value=None) as club,
+    ):
+        result = _runtime().process_shot(
+            impact_timestamp=1.0, ball_speed_mph=100.0, club="7i", club_speed_mph=74.0
+        )
+
+    measurement = result.measurement
+    assert not measurement.accepted
+    assert measurement.status == "rejected_ops_guided_angle_ambiguous"
+    assert measurement.angle_deg is None
+    assert measurement.horizontal_deg is None
+    assert camera_horizontal_input(measurement) == (None, None)
+    assert accepted_range_evidence(measurement.range_evidence) is None
+    assert measurement.impact_t_s is None
+    assert club.call_args.kwargs["impact_t_s"] is None
+    assert measurement.track_ambiguity["angle_spread_deg"] == pytest.approx(25.3)
+    assert len(measurement.to_dict()["track_ambiguity"]["candidates"]) == 2
+    assert baseline.accepted and all(item.accepted for item in recoveries)
+
+
+@pytest.mark.parametrize("spread, accepted", [(7.9, True), (8.0, True), (8.1, False)])
+def test_ops_guided_recovery_uses_the_existing_channel_disagreement_budget(spread, accepted):
+    baseline = LCMFResult(status="accepted", angle_deg=33.3, track_speed_mph=60.0)
+    candidates = [_candidate(100.0), _candidate(102.0)]
+    recoveries = [
+        LCMFResult(
+            status="accepted_low_confidence_recovery",
+            angle_deg=angle,
+            track_speed_mph=c.track.speed_mph,
+            n_frames=7,
+            single_channel=True,
+        )
+        for angle, c in zip((13.0, 13.0 + spread), candidates)
+    ]
+
+    with (
+        patch("openflight.iwr6843.runtime.estimate_lcmf_v1", side_effect=[baseline, *recoveries]),
+        patch("openflight.iwr6843.runtime.find_recovery_candidates", return_value=candidates),
+    ):
+        measurement = (
+            _runtime()
+            .process_shot(impact_timestamp=1.0, ball_speed_mph=100.0, club="7i")
+            .measurement
+        )
+
+    assert measurement.accepted is accepted
+    if accepted:
+        assert measurement.angle_deg == pytest.approx(13.0)

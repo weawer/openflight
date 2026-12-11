@@ -14,7 +14,8 @@ class BallData:
     SideSpin: float = 0.0
     HLA: float = 0.0
     VLA: float = 0.0
-    CarryDistance: float = 0.0
+    # Optional in OpenConnect V1: None leaves it off the wire, so the simulator flies the ball.
+    CarryDistance: Optional[float] = None
 
 
 @dataclass
@@ -24,7 +25,7 @@ class ClubData:
     FaceToTarget: float = 0.0
     Lie: float = 0.0
     Loft: float = 0.0
-    Path: float = 0.0
+    Path: Optional[float] = None
     SpeedAtImpact: float = 0.0
     VerticalFaceImpact: float = 0.0
     HorizontalFaceImpact: float = 0.0
@@ -64,7 +65,13 @@ class GSProResponse:
 
 
 def serialize_payload(payload: ShotPayload) -> bytes:
-    return json.dumps(asdict(payload), separators=(",", ":")).encode("utf-8")
+    data = asdict(payload)
+    # optional fields with no value are left out, never sent as 0
+    # (the measured-only ClubData dict may not carry the key at all)
+    for section, key in (("BallData", "CarryDistance"), ("ClubData", "Path")):
+        if key in data[section] and data[section][key] is None:
+            del data[section][key]
+    return json.dumps(data, separators=(",", ":")).encode("utf-8")
 
 
 def build_heartbeat(device_id: str, units: str, shot_number: int) -> bytes:

@@ -41,7 +41,7 @@ Written by `src/openflight/session_logger.py`.
 
 | Type | Written when |
 | --- | --- |
-| `shot_detected` | A shot is measured. Ball speed, club speed, spin, angles, carry. |
+| `shot_detected` | A shot is measured. Ball speed, club speed, spin, angles, carry, and `metrics`: every golf metric with its label, source, range and reason. |
 
 ### Capture data
 
@@ -61,6 +61,7 @@ Written by `src/openflight/session_logger.py`.
 | `sim_status` | Simulator connection status changed. |
 | `sim_player` | Player state — target, handedness, club. |
 | `power_status` | Battery and external-power status. |
+| `air_conditions` | The air the raw flight uses changed source or reason: the BME280's reading, or ISA with why. |
 
 ## Size
 

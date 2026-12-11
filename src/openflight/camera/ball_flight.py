@@ -10,22 +10,93 @@ from __future__ import annotations
 
 import math
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
+from openflight.camera import ball_pixels
+from openflight.camera.club_delivery import camera_contact_time, frame_clock
 from openflight.camera.club_motion import (
     BALL_DIAMETER_MM,
     ReferenceBall,
+    background_median,
     detect_impact_frame,
     detect_impact_reference_ball,
     detect_reference_ball,
+    measure_resting_ball,
 )
-from openflight.camera.geometry import deroll_normalized_offsets
+from openflight.camera.geometry import (
+    forward_distance_from_slant_range,
+    intersect_radar_range_sphere,
+    resting_ball_camera_model,
+    unit_world_rays,
+)
+from openflight.camera.range_query import CameraRangeQuery
+from openflight.horizontal_frame import frame_for, to_boresight_deg, to_reported_deg
+from openflight.iwr6843.tracking import BallTrack, accepted_range_evidence
 
 MPH_PER_MS = 2.23694
 PARAMETER_SWEEP_SIZE = 27
 MAX_IWR_FALLBACK_ABS_DEG = 20.0
+# The resting-ball gate: diameter in px at 640x400 (scaled by ball_pixels for
+# other modes), centre as fractions of the frame.
+REFERENCE_BALL_DIAMETER_PX = ball_pixels.REFERENCE_BALL_DIAMETER_PX
+# Per-frame motion limits below were tuned at 640x400, about 300 fps.
+REFERENCE_FRAME_INTERVAL_S = 1.0 / 300.0
+REFERENCE_BALL_X_FRACTION = (0.1, 0.9)
+REFERENCE_BALL_Y_FRACTION = (0.4, 0.95)
+# With a setup ball the gate follows it; the fixed fractions apply only without one.
+# The box is fixed and the ball may rest anywhere in it: Harjot-outdoor-test-1's resting
+# balls lay up to 3.1 of the setup ball's diameters (131 px) from where the setup saw it.
+SETUP_BALL_SEARCH_DIAMETERS = 4.0
+SETUP_BALL_SIZE_RATIO = (0.6, 1.6)
+
+
+def reference_ball_gate(
+    setup_ball: dict | None, image_width_px: int, image_height_px: int
+) -> dict[str, Any]:
+    """Where and at what size the resting ball is accepted, and which rule says so."""
+    if setup_ball:
+        x, y, diameter = (float(setup_ball[key]) for key in ("x", "y", "diameter_px"))
+        reach = SETUP_BALL_SEARCH_DIAMETERS * diameter
+        return {
+            "source": "setup_ball",
+            "setup_ball": {"x": x, "y": y, "diameter_px": diameter},
+            "region_px": [
+                max(0.0, x - reach),
+                max(0.0, y - reach),
+                min(float(image_width_px), x + reach),
+                min(float(image_height_px), y + reach),
+            ],
+            "diameter_px": [
+                diameter * SETUP_BALL_SIZE_RATIO[0],
+                diameter * SETUP_BALL_SIZE_RATIO[1],
+            ],
+        }
+    scale = ball_pixels.pixel_scale(image_width_px)
+    left, right = (image_width_px * f for f in REFERENCE_BALL_X_FRACTION)
+    top, bottom = (image_height_px * f for f in REFERENCE_BALL_Y_FRACTION)
+    return {
+        "source": "fixed_fractions",
+        "setup_ball": None,
+        "region_px": [left, top, right, bottom],
+        "diameter_px": list(ball_pixels.ball_diameter_bounds_px(scale)),
+    }
+
+
+def gate_admits(gate: dict[str, Any], candidate) -> bool:
+    """Whether a resting-ball candidate lies in the gate's region at its size."""
+    left, top, right, bottom = gate["region_px"]
+    smallest, largest = gate["diameter_px"]
+    return (
+        smallest <= candidate.diameter_px <= largest
+        and left <= candidate.x <= right
+        and top <= candidate.y <= bottom
+    )
+
+
+# pylint: disable=no-member
 
 
 @dataclass(frozen=True)
@@ -53,7 +124,9 @@ class CameraBallGeometry:
     # Camera optical-center position relative to radar center. Positive is
     # target-right when viewed from behind the sensors looking downrange.
     camera_lateral_offset_m: float = 0.0
-    horizontal_offset_deg: float = 0.0
+    # -(target yaw), + when the boresight points right of the target line; added
+    # once to every reported horizontal angle. None: no target line set.
+    horizontal_offset_deg: float | None = None
     # Convert saved-image horizontal pixels back to physical target direction.
     # Mirrored operator previews use -1; unmirrored captures use +1.
     horizontal_pixel_sign: float = 1.0
@@ -61,17 +134,36 @@ class CameraBallGeometry:
     ball_diameter_m: float = BALL_DIAMETER_MM / 1000.0
     image_width_px: int = 640
     image_height_px: int = 400
+    camera_forward_offset_m: float = 0.0
+    calibrated_model: Any = None
+    # Resting ball's side offset from the radar axis, + target-right; 0 = dead ahead.
+    ball_lateral_offset_m: float = 0.0
+    # Calibrated camera pitch and focal length; None: the resting ball sets both.
+    setup_pitch_deg: float | None = None
+    setup_focal_px: float | None = None
 
     @property
     def ball_forward_m(self) -> float:
         """Forward radar-to-ball distance derived from tee slant range."""
-        vertical = self.ball_height_m - self.radar_height_m
-        return math.sqrt(max(self.tee_range_m**2 - vertical**2, 1e-9))
+        vertical = math.hypot(self.ball_height_m - self.radar_height_m, self.ball_lateral_offset_m)
+        return forward_distance_from_slant_range(self.tee_range_m, vertical)
+
+    @property
+    def ball_position_lfu(self) -> np.ndarray:
+        """The resting ball in the radar-centred lateral, forward, up frame."""
+        return np.array([self.ball_lateral_offset_m, self.ball_forward_m, self.ball_height_m])
+
+    @property
+    def camera_ball_forward_m(self) -> float:
+        """Forward camera-to-ball distance; positive camera offset is downrange."""
+        return self.ball_forward_m - self.camera_forward_offset_m
 
     @property
     def camera_origin(self) -> np.ndarray:
         """Camera origin in the radar-centered world coordinate system."""
-        return np.array([self.camera_lateral_offset_m, 0.0, self.camera_height_m])
+        return np.array(
+            [self.camera_lateral_offset_m, self.camera_forward_offset_m, self.camera_height_m]
+        )
 
 
 @dataclass(frozen=True)
@@ -92,6 +184,13 @@ class CameraBallEstimate:
     first_frame: int | None = None
     last_frame: int | None = None
     depth_source: str | None = None
+    range_query_diagnostics: dict = field(default_factory=dict)
+    reference_ball_diagnostics: dict[str, Any] | None = None
+    # The IWR ball track's own status; a rejected track is never camera depth.
+    range_evidence_status: str | None = None
+    timing_anchor: str | None = None
+    contact_frame: int | None = None
+    timestamp_source: str | None = None
     median_residual_px: float | None = None
     median_horizontal_residual_px: float | None = None
     median_vertical_residual_px: float | None = None
@@ -99,6 +198,9 @@ class CameraBallEstimate:
     jackknife_mad_deg: float | None = None
     profile_span_deg: float | None = None
     impact_delay_ms: float | None = None
+    # unit_boresight or target_line; set with horizontal_deg
+    horizontal_frame: str | None = None
+    camera_model: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,32 +240,112 @@ class _HorizontalFit:
     impact_delay_ms: float
 
 
+# The located tee's range against time (C9a): resting range + OPS speed x time since the
+# camera's own contact frame, in the radar's slant range like an IWR walk.
+LOCATED_TEE_DEPTH = "located_tee_plus_ops_speed"
+_LOCATED_TEE_RES_M = 0.01
+
+
+@dataclass(frozen=True)
+class LocatedTeeRangeEvidence:
+    """Range evidence shaped like an IWR walk's (``track.range_at``, ``impact_t_s``,
+    ``geometry.range_res_m``), built from the camera's located tee and the OPS speed."""
+
+    track: BallTrack
+    geometry: Any
+    impact_t_s: float = 0.0
+    status: str = "accepted_located_tee"
+
+
+def located_tee_range_evidence(
+    range_m: float, ops_ball_speed_mph: float
+) -> LocatedTeeRangeEvidence:
+    """The ball's radar range against time from contact: the located tee, then the OPS
+    ball speed (the OPS's radial speed sits beside the radar's line of sight)."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    speed = float(ops_ball_speed_mph) / MPH_PER_MS
+    track = BallTrack(
+        speed_ms=speed,
+        slope_bins=speed / _LOCATED_TEE_RES_M,
+        intercept_bins=float(range_m) / _LOCATED_TEE_RES_M,
+        rms_bins=0.0,
+        n_inliers=0,
+        t_first=0.0,
+        t_last=0.0,
+        low_confidence=False,
+    )
+    return LocatedTeeRangeEvidence(track, SimpleNamespace(range_res_m=_LOCATED_TEE_RES_M))
+
+
+# The path's appearance gate: a ball in flight looks like the same ball at rest, so the
+# gate is the resting ball's own lit cap at the candidates' brightness threshold. A
+# saturated round ball (mean 255, shape 0) keeps the original 195 / 0.55: the intensity
+# floor keeps its 195/255 share of the rest's mean, the shape allowance its 0.55 over it.
+ORIGINAL_MIN_INTENSITY = 195.0
+SATURATED_INTENSITY = 255.0
+SHAPE_MARGIN = 0.55
+MIN_REST_CAP_PIXELS = 4
+
+
+def appearance_gate(*, rest_intensity: float, rest_shape: float) -> dict[str, float]:
+    """The flight path's intensity floor and shape ceiling from the resting ball's lit cap
+    (its mean brightness and |log(width/height)| above the same threshold)."""
+    return {
+        "min_intensity": min(
+            ORIGINAL_MIN_INTENSITY,
+            ORIGINAL_MIN_INTENSITY / SATURATED_INTENSITY * float(rest_intensity),
+        ),
+        "max_shape": float(rest_shape) + SHAPE_MARGIN,
+    }
+
+
+def _rest_cap(background: np.ndarray, anchor: ReferenceBall, bright: int) -> tuple[float, float]:
+    """(mean, |log(w/h)|) of the resting ball's pixels above ``bright`` in the still scene;
+    a ball with no cap above it reads as saturated and round (the original gate)."""
+    yy, xx = np.ogrid[: background.shape[0], : background.shape[1]]
+    disk = (xx - anchor.x) ** 2 + (yy - anchor.y) ** 2 <= (anchor.diameter_px / 2.0) ** 2
+    cap = disk & (background > bright)
+    if int(cap.sum()) < MIN_REST_CAP_PIXELS:
+        return SATURATED_INTENSITY, 0.0
+    rows, cols = np.nonzero(cap)
+    width, height = int(np.ptp(cols)) + 1, int(np.ptp(rows)) + 1
+    return float(background[cap].mean()), abs(math.log(width / height))
+
+
 def _camera_model(
     anchor: ReferenceBall,
     geometry: CameraBallGeometry,
 ) -> tuple[float, float, np.ndarray]:
-    """Infer focal scale and pose from the stationary regulation-size ball."""
-    center_x = geometry.image_width_px / 2.0
-    center_y = geometry.image_height_px / 2.0
-    camera_ball_range = math.sqrt(
-        geometry.camera_lateral_offset_m**2
-        + geometry.ball_forward_m**2
-        + (geometry.ball_height_m - geometry.camera_height_m) ** 2
+    """Focal scale and pose: the unit's calibration, else the resting ball."""
+    return _checked_camera_model(anchor, geometry)[0]
+
+
+def _checked_camera_model(
+    anchor: ReferenceBall,
+    geometry: CameraBallGeometry,
+) -> tuple[tuple[float, float, np.ndarray], dict | None]:
+    """The model and its provenance: calibrated tilt sets pitch and focal length,
+    else the resting ball does, labelled uncalibrated."""
+    if geometry.calibrated_model is not None:
+        return (1.0, 0.0, np.zeros(3)), None
+    ball_position = geometry.ball_position_lfu
+    focal_px, pitch_rad, radar_from_camera, record = resting_ball_camera_model(
+        setup_pitch_deg=geometry.setup_pitch_deg,
+        setup_focal_px=geometry.setup_focal_px,
+        ball_x_px=anchor.x,
+        ball_y_px=anchor.y,
+        ball_diameter_px=anchor.diameter_px,
+        ball_diameter_m=geometry.ball_diameter_m,
+        image_width_px=geometry.image_width_px,
+        image_height_px=geometry.image_height_px,
+        horizontal_pixel_sign=geometry.horizontal_pixel_sign,
+        roll_correction_deg=geometry.roll_correction_deg,
+        camera_origin_lfu=geometry.camera_origin,
+        radar_origin_lfu=np.array([0.0, 0.0, geometry.radar_height_m]),
+        ball_position_lfu=ball_position,
     )
-    focal_px = anchor.diameter_px * camera_ball_range / geometry.ball_diameter_m
-    ball_x = geometry.horizontal_pixel_sign * (anchor.x - center_x) / focal_px
-    ball_z = -(anchor.y - center_y) / focal_px
-    _ball_x, ball_z = deroll_normalized_offsets(
-        ball_x,
-        ball_z,
-        geometry.roll_correction_deg,
-    )
-    pitch = math.atan2(
-        geometry.ball_height_m - geometry.camera_height_m,
-        geometry.ball_forward_m,
-    ) - math.atan2(ball_z, 1.0)
-    radar_from_camera = geometry.camera_origin - np.array([0.0, 0.0, geometry.radar_height_m])
-    return focal_px, pitch, radar_from_camera
+    return (focal_px, pitch_rad, radar_from_camera), record
 
 
 def _project(
@@ -173,16 +355,20 @@ def _project(
     model: tuple[float, float, np.ndarray],
     geometry: CameraBallGeometry,
 ) -> np.ndarray | None:
-    _focal_px, _pitch, radar_from_camera = model
-    ray = _camera_ray(candidate, model=model, geometry=geometry)
-    ray_offset = float(ray @ radar_from_camera)
-    discriminant = ray_offset**2 - (float(radar_from_camera @ radar_from_camera) - radar_range_m**2)
-    if discriminant < 0.0:
+    try:
+        if geometry.calibrated_model is not None:
+            return geometry.calibrated_model.reconstruct(
+                np.array([candidate.x, candidate.y]), radar_range_m
+            )
+        ray = _camera_ray(candidate, model=model, geometry=geometry)
+        return intersect_radar_range_sphere(
+            ray,
+            radar_range_m,
+            camera_origin_lfu=geometry.camera_origin,
+            radar_origin_lfu=np.array([0.0, 0.0, geometry.radar_height_m]),
+        )
+    except ValueError:
         return None
-    distance = -ray_offset + math.sqrt(discriminant)
-    if distance <= 0.0:
-        return None
-    return geometry.camera_origin + distance * ray
 
 
 def _camera_ray(
@@ -192,42 +378,18 @@ def _camera_ray(
     geometry: CameraBallGeometry,
 ) -> np.ndarray:
     """Return the unit camera ray through a detected ball centroid."""
+    if geometry.calibrated_model is not None:
+        return geometry.calibrated_model.rays(np.array([candidate.x, candidate.y]))
     focal_px, pitch, _radar_from_camera = model
-    image_x = (
-        geometry.horizontal_pixel_sign * (candidate.x - geometry.image_width_px / 2.0) / focal_px
+    return unit_world_rays(
+        np.array([candidate.x, candidate.y]),
+        focal_px=focal_px,
+        pitch_rad=pitch,
+        image_width_px=geometry.image_width_px,
+        image_height_px=geometry.image_height_px,
+        horizontal_pixel_sign=geometry.horizontal_pixel_sign,
+        roll_correction_deg=geometry.roll_correction_deg,
     )
-    image_z = -(candidate.y - geometry.image_height_px / 2.0) / focal_px
-    image_x, image_z = deroll_normalized_offsets(
-        image_x,
-        image_z,
-        geometry.roll_correction_deg,
-    )
-    ray = np.array(
-        [
-            image_x,
-            math.cos(pitch) - image_z * math.sin(pitch),
-            math.sin(pitch) + image_z * math.cos(pitch),
-        ]
-    )
-    ray /= np.linalg.norm(ray)
-    return ray
-
-
-def _project_from_ball_size(
-    candidate: BallCandidate,
-    *,
-    model: tuple[float, float, np.ndarray],
-    geometry: CameraBallGeometry,
-) -> np.ndarray | None:
-    """Project a regulation ball using apparent diameter as camera depth."""
-    measured_diameter_px = math.sqrt(4.0 * candidate.area / math.pi)
-    if measured_diameter_px <= 0.0:
-        return None
-    camera_range_m = model[0] * geometry.ball_diameter_m / measured_diameter_px
-    if not 0.25 <= camera_range_m <= 15.0:
-        return None
-    ray = _camera_ray(candidate, model=model, geometry=geometry)
-    return geometry.camera_origin + camera_range_m * ray
 
 
 def _candidates(
@@ -238,6 +400,7 @@ def _candidates(
     bright_threshold: int,
     difference_threshold: int,
     min_area: int,
+    scale: float = 1.0,
 ) -> list[BallCandidate]:
     try:
         import cv2  # noqa: PLC0415  pylint: disable=import-outside-toplevel
@@ -254,11 +417,11 @@ def _candidates(
         aspect = width / max(height, 1)
         fill = area / max(width * height, 1)
         if not (
-            min_area <= area <= 400
+            min_area * scale * scale <= area <= 400 * scale * scale
             and 0.35 <= aspect <= 2.8
             and fill >= 0.18
-            and abs(x - anchor.x) < 160
-            and 10 < y < anchor.y + 15
+            and abs(x - anchor.x) < 160 * scale
+            and 10 < y < anchor.y + 15 * scale
         ):
             continue
         left = int(stats[label][cv2.CC_STAT_LEFT])
@@ -301,12 +464,16 @@ def _rough_path_score(path: list[tuple[int, BallCandidate]]) -> float:
 def _pixel_paths(
     nodes: list[list[BallCandidate]],
     anchor: ReferenceBall,
+    *,
+    scale: float = 1.0,
+    motion_scale: float = 1.0,
 ) -> list[list[tuple[int, BallCandidate]]]:
+    """Plausible launch paths; ``motion_scale`` is pixel scale x frame interval ratio."""
     all_paths: list[list[tuple[int, BallCandidate]]] = []
     frontier: list[list[tuple[int, BallCandidate]]] = []
     for frame in range(min(5, len(nodes))):
         for candidate in nodes[frame]:
-            if math.hypot(candidate.x - anchor.x, candidate.y - anchor.y) <= 70.0:
+            if math.hypot(candidate.x - anchor.x, candidate.y - anchor.y) <= 70.0 * scale:
                 frontier.append([(frame, candidate)])
     all_paths.extend(frontier)
     for _ in range(len(nodes)):
@@ -318,7 +485,8 @@ def _pixel_paths(
                 for candidate in nodes[frame]:
                     delta_x = candidate.x - previous.x
                     delta_y = candidate.y - previous.y
-                    if abs(delta_x) <= 30.0 * gap and -38.0 * gap <= delta_y <= -0.5 * gap:
+                    step = gap * motion_scale
+                    if abs(delta_x) <= 30.0 * step and -38.0 * step <= delta_y <= -0.5 * gap:
                         extended.append([*path, (frame, candidate)])
         if not extended:
             break
@@ -331,23 +499,24 @@ def _pixel_paths(
 
 
 def _clean_launch_path(
-    path: list[tuple[int, BallCandidate]],
-    frame_indices: list[int],
-) -> dict[int, BallCandidate]:
+    path: list[tuple[int, BallCandidate]], frame_indices: list[int]
+) -> list[tuple[int, BallCandidate]]:
+    """Remove isolated trajectory outliers and fill only a single-frame gap."""
     points = [(frame_indices[relative], candidate) for relative, candidate in path]
     for _ in range(2):
         if len(points) < 4:
             break
-        slopes_x = []
-        slopes_y = []
-        for first_index, (first_frame, first) in enumerate(points):
-            for second_frame, second in points[first_index + 1 :]:
-                delta = second_frame - first_frame
-                if delta > 0:
-                    slopes_x.append((second.x - first.x) / delta)
-                    slopes_y.append((second.y - first.y) / delta)
-        velocity_x = statistics.median(slopes_x)
-        velocity_y = statistics.median(slopes_y)
+        slopes = [
+            (
+                (second.x - first.x) / (second_frame - first_frame),
+                (second.y - first.y) / (second_frame - first_frame),
+            )
+            for index, (first_frame, first) in enumerate(points)
+            for second_frame, second in points[index + 1 :]
+            if second_frame > first_frame
+        ]
+        velocity_x = statistics.median(value[0] for value in slopes)
+        velocity_y = statistics.median(value[1] for value in slopes)
         intercept_x = statistics.median(
             candidate.x - velocity_x * frame for frame, candidate in points
         )
@@ -365,22 +534,239 @@ def _clean_launch_path(
         if len(kept) == len(points) or len(kept) < 4:
             break
         points = kept
-
-    result = dict(points)
+    filled = dict(points)
     for (first_frame, first), (second_frame, second) in zip(points, points[1:]):
-        if second_frame - first_frame != 2:
-            continue
-        result[first_frame + 1] = BallCandidate(
-            x=(first.x + second.x) / 2.0,
-            y=(first.y + second.y) / 2.0,
-            area=round((first.area + second.area) / 2.0),
-            width=round((first.width + second.width) / 2.0),
-            height=round((first.height + second.height) / 2.0),
-            fill=(first.fill + second.fill) / 2.0,
-            circularity=(first.circularity + second.circularity) / 2.0,
-            mean_intensity=(first.mean_intensity + second.mean_intensity) / 2.0,
+        if second_frame - first_frame == 2:
+            filled[first_frame + 1] = BallCandidate(
+                x=(first.x + second.x) / 2.0,
+                y=(first.y + second.y) / 2.0,
+                area=round((first.area + second.area) / 2.0),
+                width=round((first.width + second.width) / 2.0),
+                height=round((first.height + second.height) / 2.0),
+                fill=(first.fill + second.fill) / 2.0,
+                circularity=(first.circularity + second.circularity) / 2.0,
+                mean_intensity=(first.mean_intensity + second.mean_intensity) / 2.0,
+            )
+    relative = {frame: index for index, frame in enumerate(frame_indices)}
+    return [(relative[frame], candidate) for frame, candidate in sorted(filled.items())]
+
+
+def _reference_candidate(candidate: ReferenceBall | None, reason: str | None) -> dict[str, Any]:
+    return {
+        "status": "available" if candidate is not None and reason is None else "rejected",
+        "reason": reason,
+        "candidate": vars(candidate).copy() if candidate is not None else None,
+    }
+
+
+# Two detectors on one ball (their centres agree) that measure it at different sizes:
+# the one whose size is the ball's expected size, within the band two agreeing detectors
+# may differ by, is taken. Harjot-outdoor-test-1 shot 14, at dusk: the impact detector's
+# fixed 45 DN departure threshold kept only the lit upper half, 23.2 px, of a ball the
+# scene detector measured at 40.6 px and its distance puts at 45.5 px.
+EXPECTED_SIZE_RATIO = (0.75, 1.33)
+
+
+def expected_reference_diameter(
+    geometry, setup_ball: dict | None, *, lens_focal_px: float | None = None
+) -> tuple[float | None, str | None]:
+    """The resting ball's expected diameter in pixels, and what says so.
+
+    Its distance from the lens (the tee range) with the unit's calibrated focal length,
+    else the lens's; without either, the size the setup's (or this shot's) look measured.
+    """
+    focal, source = None, None
+    if getattr(geometry, "setup_focal_px", None) is not None:
+        focal, source = float(geometry.setup_focal_px), "calibrated_focal_and_tee_range"
+    elif lens_focal_px is not None and math.isfinite(float(lens_focal_px)) and lens_focal_px > 0:
+        focal, source = float(lens_focal_px), "lens_focal_and_tee_range"
+    if focal is not None:
+        distance = float(np.linalg.norm(geometry.ball_position_lfu - geometry.camera_origin))
+        if distance > 0.0:
+            return focal * geometry.ball_diameter_m / distance, source
+    if setup_ball and setup_ball.get("diameter_px"):
+        return float(setup_ball["diameter_px"]), "setup_ball"
+    return None, None
+
+
+def _resolve_by_size(
+    scene: ReferenceBall, impact: ReferenceBall, expected_px: float | None
+) -> str | None:
+    """Which detector alone measured the ball at its expected size, if exactly one did."""
+    if expected_px is None:
+        return None
+    low, high = EXPECTED_SIZE_RATIO
+    sized = [
+        name
+        for name, candidate in (("scene", scene), ("impact", impact))
+        if low <= candidate.diameter_px / expected_px <= high
+    ]
+    return sized[0] if len(sized) == 1 else None
+
+
+# pylint: disable-next=too-many-branches
+def _measured_here(
+    resting_ball: tuple[float, float, float] | None, candidate: ReferenceBall
+) -> ReferenceBall | None:
+    """The range chain's resting-ball fit, when it sits on ``candidate``: within half a
+    diameter of it. Its fit already found a lit ball there, so it is not fitted again."""
+    if resting_ball is None:
+        return None
+    x, y, diameter = (float(value) for value in resting_ball)
+    if not (diameter > 0 and math.hypot(x - candidate.x, y - candidate.y) <= 0.5 * diameter):
+        return None
+    return ReferenceBall(
+        x=x, y=y, diameter_px=diameter, area_px=int(round(math.pi * (diameter / 2.0) ** 2))
+    )
+
+
+# Where the reference ball came from (``_select_reference_ball``).
+BOX_RESTING_BALL_SOURCE = "resting_ball_in_box"
+SCENE_DETECTOR_SOURCE = "scene_detector"
+
+
+def _select_reference_ball(  # pylint: disable=too-many-locals,too-many-arguments
+    frames,
+    trigger_frame: int,
+    geometry,
+    *,
+    setup_ball: dict | None = None,
+    lens_focal_px: float | None = None,
+    resting_ball: tuple[float, float, float] | None = None,
+    box_resting_ball: dict | None = None,
+):
+    """Choose between scene and impact evidence, keeping both; detectors that
+    disagree withhold the ball, unless they sit on one ball and only one of them
+    measured it at its expected size. ``resting_ball`` (x, y, diameter px): this clip's
+    resting ball as the range chain already measured it (the same lit-sphere fit).
+
+    ``box_resting_ball`` (``swing_tilt.resting_ball_px``: the ball the setup box finds in
+    the clip's own pre-impact frames, the surface solve's and swing-tilt pair's) is the
+    reference ball when there is one; the scene-wide detector looks only when the box
+    holds no ball. ``reference_source`` names which."""
+    candidates: dict[str, ReferenceBall | None] = {"scene": None, "impact": None}
+    reasons: dict[str, str | None] = {"scene": None, "impact": None}
+    scale = ball_pixels.pixel_scale(geometry.image_width_px)
+    expected_px, expected_source = expected_reference_diameter(
+        geometry, setup_ball, lens_focal_px=lens_focal_px
+    )
+    gate = reference_ball_gate(setup_ball, geometry.image_width_px, geometry.image_height_px)
+    if box_resting_ball:
+        diameter = float(box_resting_ball["diameter_px"])
+        selected = ReferenceBall(
+            x=float(box_resting_ball["x_px"]),
+            y=float(box_resting_ball["y_px"]),
+            diameter_px=diameter,
+            area_px=int(round(math.pi * (diameter / 2.0) ** 2)),
         )
-    return result
+        not_run = "not run: the setup box holds the resting ball"
+        return selected, {
+            "scene": _reference_candidate(None, not_run),
+            "impact": _reference_candidate(None, not_run),
+            "agreement": None,
+            "distance_px": None,
+            "size_ratio": None,
+            "selected_source": BOX_RESTING_BALL_SOURCE,
+            "reference_source": BOX_RESTING_BALL_SOURCE,
+            "box_resting_ball": dict(box_resting_ball),
+            "selected_candidate": vars(selected).copy(),
+            "disagreement": False,
+            "expected_diameter": {"diameter_px": expected_px, "source": expected_source},
+            "gate": gate,
+        }
+    region = tuple(int(round(value)) for value in gate["region_px"]) if setup_ball else None
+    # the scene detector and the resting-ball fit both read the still scene: take it once
+    background = background_median(frames)
+    for name, detector, kwargs in (
+        (
+            "scene",
+            detect_reference_ball,
+            {"pixel_scale": scale, "roi": region, "background": background},
+        ),
+        (
+            "impact",
+            detect_impact_reference_ball,
+            {"trigger_frame_index": trigger_frame, "pixel_scale": scale, "region": region},
+        ),
+    ):
+        try:
+            candidates[name] = detector(frames, **kwargs)
+        except (RuntimeError, ValueError) as error:
+            reasons[name] = f"{type(error).__name__}: {error}"
+    unlit = False
+    if setup_ball and candidates["scene"] is not None:
+        # the setup measured its ball as a lit sphere on its outline: so is this one, or
+        # it is not the ball (Harjot-outdoor-test-1 shots 5 and 8: a gap in the net)
+        measured = _measured_here(resting_ball, candidates["scene"]) or measure_resting_ball(
+            frames, candidates["scene"], float(setup_ball["diameter_px"]), background=background
+        )
+        if measured is None:
+            unlit = True
+        else:
+            candidates["scene"] = measured
+
+    def plausible(candidate: ReferenceBall | None) -> bool:
+        if candidate is None:
+            return False
+        basic = gate_admits(gate, candidate)
+        if not basic or geometry.calibrated_model is None:
+            return basic
+        try:
+            point = geometry.calibrated_model.reconstruct(
+                np.asarray([candidate.x, candidate.y]), geometry.tee_range_m
+            )
+        except ValueError:
+            return False
+        expected = geometry.ball_position_lfu
+        return float(np.linalg.norm(point - expected)) <= 0.15
+
+    observations = dict(candidates)
+    eligible = dict(candidates)
+    if unlit:
+        reasons["scene"] = "no lit ball where the scene detector found one"
+        eligible["scene"] = None
+    for name, candidate in observations.items():
+        if candidate is not None and eligible[name] is not None and not plausible(candidate):
+            reasons[name] = (
+                "candidate is not where or the size the setup ball was"
+                if setup_ball
+                else "candidate failed size or hitting-zone geometry"
+            )
+            eligible[name] = None
+    scene, impact = eligible["scene"], eligible["impact"]
+    agreement = None
+    selected = None
+    selected_source = None
+    if scene is not None and impact is not None:
+        distance = math.hypot(scene.x - impact.x, scene.y - impact.y)
+        size_ratio = impact.diameter_px / scene.diameter_px
+        same_place = distance <= max(8.0, 0.75 * scene.diameter_px)
+        agreement = same_place and 0.75 <= size_ratio <= 1.33
+        sized = _resolve_by_size(scene, impact, expected_px) if same_place else None
+        if agreement:
+            selected, selected_source = impact, "detector_agreement"
+        elif sized is not None:
+            selected = scene if sized == "scene" else impact
+            selected_source = f"{sized}_by_expected_size"
+        else:
+            selected_source = "detector_disagreement"
+    elif scene is not None or impact is not None:
+        selected = scene or impact
+        selected_source = "scene_only" if scene is not None else "impact_only"
+    diagnostics = {
+        "scene": _reference_candidate(observations["scene"], reasons["scene"]),
+        "impact": _reference_candidate(observations["impact"], reasons["impact"]),
+        "agreement": agreement,
+        "distance_px": distance if scene is not None and impact is not None else None,
+        "size_ratio": size_ratio if scene is not None and impact is not None else None,
+        "selected_source": selected_source,
+        "reference_source": SCENE_DETECTOR_SOURCE,
+        "selected_candidate": vars(selected).copy() if selected is not None else None,
+        "disagreement": agreement is False,
+        "expected_diameter": {"diameter_px": expected_px, "source": expected_source},
+        "gate": gate,
+    }
+    return selected, diagnostics
 
 
 def _track_launch_ball(
@@ -404,7 +790,10 @@ def _track_launch_ball(
     ]
     options = []
     for path in _pixel_paths(nodes, reference_ball):
-        cleaned = _clean_launch_path(path, frame_indices)
+        cleaned = {
+            frame_indices[relative]: candidate
+            for relative, candidate in _clean_launch_path(path, frame_indices)
+        }
         if len(cleaned) < 4:
             continue
         ordered = sorted(cleaned.items())
@@ -459,13 +848,13 @@ def _fit_horizontal_launch(  # pylint: disable=too-many-arguments
         return None
 
     model = _camera_model(reference_ball, geometry)
-    tee = np.array([0.0, geometry.ball_forward_m, geometry.ball_height_m])
+    tee = geometry.ball_position_lfu
     projected_tee = _project_world_points(tee[None, :], model=model, geometry=geometry)[0]
     image_alignment = np.array([reference_ball.x, reference_ball.y]) - projected_tee
     speed_ms = speed_mph / MPH_PER_MS
     vertical = math.radians(vertical_deg)
     target_angles = np.linspace(-20.0, 20.0, 801)
-    camera_angles = np.radians(target_angles - geometry.horizontal_offset_deg)
+    camera_angles = np.radians(to_boresight_deg(target_angles, geometry.horizontal_offset_deg))
     velocities = speed_ms * np.stack(
         (
             math.cos(vertical) * np.sin(camera_angles),
@@ -538,6 +927,8 @@ def estimate_horizontal_launch(
     reference_ball: ReferenceBall | None = None,
 ) -> CameraBallEstimate:
     """Estimate horizontal launch using tracked centroids and measured vertical launch."""
+    if geometry.calibrated_model is not None:
+        return CameraBallEstimate("withheld_calibrated_horizontal_only_unsupported")
     if frames.ndim != 3 or len(frames) < 4 or len(timestamps_ns) != len(frames):
         return CameraBallEstimate("rejected_invalid_camera_frames")
     if vertical_source != "radar":
@@ -644,6 +1035,7 @@ def estimate_horizontal_launch(
         ),
         confidence_tier="experimental" if failure is None else "withheld",
         horizontal_deg=base.horizontal_deg if failure is None else None,
+        horizontal_frame=frame_for(geometry.horizontal_offset_deg) if failure is None else None,
         vertical_deg=vertical_deg,
         support=support,
         support_pct=min(100.0, 100.0 * support / 15.0),
@@ -681,8 +1073,8 @@ def _horizontal(velocity: np.ndarray) -> float:
 
 
 def _apply_horizontal_offset(angle_deg: float, offset_deg: float) -> float:
-    """Apply a measured setup yaw correction while preserving angle wrapping."""
-    return (angle_deg + offset_deg + 180.0) % 360.0 - 180.0
+    """Report an angle from the boresight with the one horizontal offset."""
+    return float(to_reported_deg(angle_deg, offset_deg))
 
 
 def _path_estimate(
@@ -690,13 +1082,15 @@ def _path_estimate(
     path: list[tuple[int, BallCandidate]],
     frame_indices: list[int],
     timestamps_ns: np.ndarray,
-    trigger_ns: int,
+    contact_ns: float,
     range_evidence,
     ops_ball_speed_mph: float,
     iwr_vertical_deg: float | None,
     model: tuple[float, float, np.ndarray],
     geometry: CameraBallGeometry,
     thresholds: tuple[int, int, int],  # retained for replay/debug provenance
+    appearance: dict[str, float] | None = None,
+    range_query: CameraRangeQuery | None = None,
 ) -> tuple[float, _PathEstimate] | None:
     del thresholds
     _focal_px, _pitch, _radar_from_camera = model
@@ -704,19 +1098,15 @@ def _path_estimate(
     positions: list[np.ndarray] = []
     actual_frames: list[int] = []
     used_candidates: list[BallCandidate] = []
+    checked_range = range_query or CameraRangeQuery(range_evidence)
     for relative_frame, candidate in path:
         frame = frame_indices[relative_frame]
-        relative_time = (int(timestamps_ns[frame]) - trigger_ns) / 1e9
-        if range_evidence is None:
-            position = _project_from_ball_size(candidate, model=model, geometry=geometry)
-        else:
-            radar_range = float(
-                range_evidence.track.range_at(
-                    range_evidence.impact_t_s + relative_time,
-                    range_evidence.geometry.range_res_m,
-                )
-            )
-            position = _project(candidate, radar_range, model=model, geometry=geometry)
+        # Radar time is the IWR's impact plus time since the camera saw contact.
+        relative_time = (int(timestamps_ns[frame]) - contact_ns) / 1e9
+        radar_range = checked_range.relative(relative_time)
+        if radar_range is None:
+            continue
+        position = _project(candidate, radar_range, model=model, geometry=geometry)
         if position is not None:
             times.append(relative_time)
             positions.append(position)
@@ -728,10 +1118,9 @@ def _path_estimate(
     times_array = np.asarray(times)
     positions_array = np.stack(positions)
     velocity, fit_median = _robust_velocity(times_array, positions_array)
-    horizontal = _apply_horizontal_offset(
-        _horizontal(velocity),
-        geometry.horizontal_offset_deg,
-    )
+    # the aim, once, calibrated or not: positions stay in the unit's frame and every
+    # horizontal angle is turned where it is reported (owner's decision 16D)
+    horizontal = _apply_horizontal_offset(_horizontal(velocity), geometry.horizontal_offset_deg)
     vertical = math.degrees(
         math.atan2(float(velocity[2]), math.hypot(float(velocity[0]), float(velocity[1])))
     )
@@ -753,23 +1142,32 @@ def _path_estimate(
     fill_median = float(np.median([candidate.fill for candidate in used_candidates]))
     circularity_median = float(np.median([candidate.circularity for candidate in used_candidates]))
     intensity_median = float(np.median([candidate.mean_intensity for candidate in used_candidates]))
-    camera_origin = np.array([0.0, 0.0, geometry.camera_height_m])
-    camera_ranges = np.linalg.norm(positions_array - camera_origin, axis=1)
-    expected_diameter = model[0] * geometry.ball_diameter_m / camera_ranges
-    measured_diameter = np.asarray(
-        [math.sqrt(4.0 * candidate.area / math.pi) for candidate in used_candidates]
+    camera_origin = (
+        geometry.calibrated_model.camera_origin_lfu
+        if geometry.calibrated_model is not None
+        else geometry.camera_origin
     )
-    size_ratio = measured_diameter / expected_diameter
-    size_ratio_median = float(np.median(size_ratio))
-    size_ratio_mad = float(np.median(np.abs(size_ratio - size_ratio_median)))
+    camera_ranges = np.linalg.norm(positions_array - camera_origin, axis=1)
+    if geometry.calibrated_model is None:
+        expected_diameter = model[0] * geometry.ball_diameter_m / camera_ranges
+        measured_diameter = np.asarray(
+            [math.sqrt(4.0 * candidate.area / math.pi) for candidate in used_candidates]
+        )
+        size_ratio = measured_diameter / expected_diameter
+        size_ratio_median = float(np.median(size_ratio))
+        size_ratio_mad = float(np.median(np.abs(size_ratio - size_ratio_median)))
+    else:
+        size_ratio_median = 1.0
+        size_ratio_mad = 0.0
+    gate = appearance or appearance_gate(rest_intensity=SATURATED_INTENSITY, rest_shape=0.0)
     if not (
         -30.0 <= horizontal <= 30.0
         and -5.0 <= vertical <= 55.0
         and 0.5 * ops_ball_speed_mph <= speed <= 1.5 * ops_ball_speed_mph
-        and shape_median <= 0.55
+        and shape_median <= gate["max_shape"]
         and fill_median >= 0.5
         and circularity_median >= 0.5
-        and intensity_median >= 195.0
+        and intensity_median >= gate["min_intensity"]
         and 0.45 <= size_ratio_median <= 2.5
         and size_ratio_mad <= 0.75
     ):
@@ -813,6 +1211,7 @@ def _confidence_tier(support: int, parameter_mad: float, window_mad: float) -> s
     return "withheld"
 
 
+# pylint: disable-next=too-many-arguments,too-many-return-statements,too-many-branches
 def estimate_camera_ball_flight(
     frames: np.ndarray,
     timestamps_ns: np.ndarray,
@@ -822,35 +1221,126 @@ def estimate_camera_ball_flight(
     geometry: CameraBallGeometry,
     ops_ball_speed_mph: float,
     iwr_vertical_deg: float | None = None,
-    ball_tracker=None,
+    sensor_timestamps_ns: np.ndarray | None = None,
+    trigger_frame_index: int | None = None,
+    setup_ball: dict | None = None,
+    lens_focal_px: float | None = None,
+    resting_ball: tuple[float, float, float] | None = None,
+    box_resting_ball: dict | None = None,
+    located_tee: dict | None = None,
 ) -> CameraBallEstimate:
-    """Estimate horizontal flight with a frozen detector-consensus sweep."""
+    """Estimate horizontal flight with a frozen detector-consensus sweep.
+
+    ``trigger_frame_index``: last frame exposed by the trigger, else nearest ``trigger_ns``.
+    ``lens_focal_px`` (the lens's focal length) sizes the resting ball from its distance.
+    ``resting_ball`` (x, y, diameter px): the range chain's fit of this clip's resting ball.
+    ``box_resting_ball``: the ball the setup box found in this clip (``_select_reference_ball``).
+    ``located_tee`` (``range_m``): the camera's located tee; without an accepted IWR walk
+    it and the OPS speed give the ball's range against time (``located_tee_range_evidence``).
+    """
+    range_evidence_status = (
+        getattr(range_evidence, "status", "accepted") if range_evidence is not None else None
+    )
+    range_evidence = accepted_range_evidence(range_evidence)
+    depth_source = (
+        LOCATED_TEE_DEPTH if isinstance(range_evidence, LocatedTeeRangeEvidence) else "iwr_range"
+    )
+    if (
+        range_evidence is None
+        and isinstance(located_tee, dict)
+        and isinstance(located_tee.get("range_m"), (int, float))
+        and ops_ball_speed_mph
+    ):
+        range_evidence = located_tee_range_evidence(located_tee["range_m"], ops_ball_speed_mph)
+        depth_source = LOCATED_TEE_DEPTH
     if frames.ndim != 3 or len(frames) < 4 or len(timestamps_ns) != len(frames):
         return CameraBallEstimate("rejected_invalid_camera_frames")
+    if geometry.calibrated_model is not None and range_evidence is None:
+        return CameraBallEstimate("rejected_calibrated_requires_iwr_range")
+    trigger_frame = (
+        int(trigger_frame_index)
+        if trigger_frame_index is not None and 0 <= trigger_frame_index < len(frames)
+        else int(np.argmin(np.abs(timestamps_ns.astype(np.int64) - trigger_ns)))
+    )
+    anchor, reference_diagnostics = _select_reference_ball(
+        frames,
+        trigger_frame,
+        geometry,
+        setup_ball=setup_ball,
+        lens_focal_px=lens_focal_px,
+        resting_ball=resting_ball,
+        box_resting_ball=box_resting_ball,
+    )
+    if anchor is None:
+        return CameraBallEstimate(
+            "rejected_reference_ball_not_found",
+            reference_ball_diagnostics=reference_diagnostics,
+        )
+    scale = ball_pixels.pixel_scale(geometry.image_width_px)
+    smallest, largest = reference_ball_gate(
+        setup_ball, geometry.image_width_px, geometry.image_height_px
+    )["diameter_px"]
+    if not smallest <= anchor.diameter_px <= largest:
+        return CameraBallEstimate(
+            "rejected_implausible_reference_ball",
+            reference_ball_diagnostics=reference_diagnostics,
+        )
+
     try:
-        anchor = detect_reference_ball(frames)
+        model, camera_check = _checked_camera_model(anchor, geometry)
     except ValueError:
-        fallback = getattr(ball_tracker, "fallback", None)
-        anchor = fallback() if fallback is not None else None
-        if anchor is None:
-            return CameraBallEstimate("rejected_reference_ball_not_found")
-    else:
-        if ball_tracker is not None:
-            resolver = getattr(ball_tracker, "resolve_stable", ball_tracker.resolve)
-            anchor, _anchor_source = resolver(anchor)
-    if not 9.0 <= anchor.diameter_px <= 30.0:
-        return CameraBallEstimate("rejected_implausible_reference_ball")
-
-    model = _camera_model(anchor, geometry)
-    trigger_frame = int(np.argmin(np.abs(timestamps_ns.astype(np.int64) - trigger_ns)))
-    frame_indices = list(range(trigger_frame, min(len(frames), trigger_frame + 15)))
+        return CameraBallEstimate(
+            "rejected_implausible_reference_ball",
+            reference_ball_diagnostics=reference_diagnostics,
+        )
+    clock_ns, timestamp_source = frame_clock(timestamps_ns, sensor_timestamps_ns)
+    # The sound trigger fires 0.5-4 ms after contact, so the IWR range is timed
+    # from the ball's departure frame.
+    contact = camera_contact_time(
+        frames,
+        clock_ns,
+        anchor,
+        trigger_index=trigger_frame,
+        timestamp_source=timestamp_source,
+    )
+    timing_anchor = "ball_departure" if contact is not None else "no_ball_departure"
+    if contact is None:
+        range_evidence = None
+        if geometry.calibrated_model is not None:
+            return CameraBallEstimate(
+                "rejected_calibrated_requires_iwr_range",
+                reference_ball_diagnostics=reference_diagnostics,
+                range_evidence_status=range_evidence_status,
+                timing_anchor=timing_anchor,
+                timestamp_source=timestamp_source,
+            )
+    if range_evidence is None:
+        return CameraBallEstimate(
+            "rejected_no_iwr_range",
+            reference_ball_diagnostics=reference_diagnostics,
+            range_evidence_status=range_evidence_status,
+            timing_anchor=timing_anchor,
+            timestamp_source=timestamp_source,
+        )
+    range_query = CameraRangeQuery(range_evidence)
+    contact_ns = contact.contact_ns
+    flight_start = contact.impact_frame + 1
+    frame_indices = list(range(flight_start, min(len(frames), flight_start + 15)))
     if len(frame_indices) < 4:
-        return CameraBallEstimate("rejected_insufficient_post_trigger_frames")
+        return CameraBallEstimate(
+            "rejected_insufficient_post_trigger_frames",
+            reference_ball_diagnostics=reference_diagnostics,
+        )
     background = np.median(frames[: min(20, len(frames))], axis=0).astype(np.uint8)
+    intervals = np.diff(clock_ns) / 1e9
+    frame_interval_s = float(np.median(intervals)) if len(intervals) else REFERENCE_FRAME_INTERVAL_S
+    motion_scale = scale * max(frame_interval_s, 1e-6) / REFERENCE_FRAME_INTERVAL_S
 
-    def collect(depth_evidence) -> list[_PathEstimate]:
+    def collect() -> list[_PathEstimate]:
         found: list[_PathEstimate] = []
         for bright in (100, 115, 130):
+            rest_intensity, rest_shape = _rest_cap(background, anchor, bright)
+            appearance = appearance_gate(rest_intensity=rest_intensity, rest_shape=rest_shape)
             for difference in (12, 18, 24):
                 for min_area in (5, 10, 20):
                     nodes = [
@@ -861,24 +1351,29 @@ def estimate_camera_ball_flight(
                             bright_threshold=bright,
                             difference_threshold=difference,
                             min_area=min_area,
+                            scale=scale,
                         )
                         for frame in frame_indices
                     ]
                     options = [
                         result
-                        for path in _pixel_paths(nodes, anchor)
+                        for raw_path in _pixel_paths(
+                            nodes, anchor, scale=scale, motion_scale=motion_scale
+                        )
                         if (
                             result := _path_estimate(
-                                path=path,
+                                path=_clean_launch_path(raw_path, frame_indices),
                                 frame_indices=frame_indices,
-                                timestamps_ns=timestamps_ns,
-                                trigger_ns=trigger_ns,
-                                range_evidence=depth_evidence,
+                                timestamps_ns=clock_ns,
+                                contact_ns=contact_ns,
+                                range_evidence=range_evidence,
                                 ops_ball_speed_mph=ops_ball_speed_mph,
                                 iwr_vertical_deg=iwr_vertical_deg,
                                 model=model,
                                 geometry=geometry,
                                 thresholds=(bright, difference, min_area),
+                                appearance=appearance,
+                                range_query=range_query,
                             )
                         )
                         is not None
@@ -887,54 +1382,31 @@ def estimate_camera_ball_flight(
                         found.append(max(options, key=lambda item: item[0])[1])
         return found
 
-    depth_source = "iwr_range" if range_evidence is not None else "camera_size"
-    estimates = collect(range_evidence)
-    if range_evidence is not None:
-        primary_tier = "withheld"
-        if estimates:
-            primary_horizontal = np.asarray([estimate.horizontal_deg for estimate in estimates])
-            primary_median = float(np.median(primary_horizontal))
-            primary_tier = _confidence_tier(
-                len(estimates),
-                float(np.median(np.abs(primary_horizontal - primary_median))),
-                float(np.median([estimate.window_mad_deg for estimate in estimates])),
-            )
-        if primary_tier == "withheld":
-            camera_only = collect(None)
-            if camera_only:
-                camera_horizontal = np.asarray(
-                    [estimate.horizontal_deg for estimate in camera_only]
-                )
-                camera_median = float(np.median(camera_horizontal))
-                camera_tier = _confidence_tier(
-                    len(camera_only),
-                    float(np.median(np.abs(camera_horizontal - camera_median))),
-                    float(np.median([estimate.window_mad_deg for estimate in camera_only])),
-                )
-                if camera_tier != "withheld":
-                    depth_source = "camera_size"
-                    estimates = camera_only
-
+    estimates = collect()
     if not estimates:
-        return CameraBallEstimate("rejected_no_stable_path")
+        return CameraBallEstimate(
+            "rejected_no_stable_path",
+            depth_source=depth_source,
+            range_evidence_status=range_evidence_status,
+            timing_anchor=timing_anchor,
+            timestamp_source=timestamp_source,
+            contact_frame=contact.impact_frame,
+            range_query_diagnostics=range_query.diagnostics,
+            reference_ball_diagnostics=reference_diagnostics,
+        )
     horizontal = np.asarray([estimate.horizontal_deg for estimate in estimates])
     median_horizontal = float(np.median(horizontal))
     parameter_mad = float(np.median(np.abs(horizontal - median_horizontal)))
     window_mad = float(np.median([estimate.window_mad_deg for estimate in estimates]))
     tier = _confidence_tier(len(estimates), parameter_mad, window_mad)
-    if depth_source == "camera_size" and tier == "high":
-        tier = "experimental"
+    if tier == "withheld":
+        tier = "low"
     representative = min(estimates, key=lambda item: abs(item.horizontal_deg - median_horizontal))
     return CameraBallEstimate(
-        status=(
-            "accepted_camera_only"
-            if tier != "withheld" and depth_source == "camera_size"
-            else "accepted"
-            if tier != "withheld"
-            else "rejected_unstable_consensus"
-        ),
+        status="low_consensus" if tier == "low" else "accepted",
         confidence_tier=tier,
-        horizontal_deg=median_horizontal if tier != "withheld" else None,
+        horizontal_deg=median_horizontal,
+        horizontal_frame=frame_for(geometry.horizontal_offset_deg),
         vertical_deg=float(np.median([estimate.vertical_deg for estimate in estimates])),
         support=len(estimates),
         support_pct=100.0 * len(estimates) / PARAMETER_SWEEP_SIZE,
@@ -946,6 +1418,13 @@ def estimate_camera_ball_flight(
         first_frame=representative.first_frame,
         last_frame=representative.last_frame,
         depth_source=depth_source,
+        range_query_diagnostics=range_query.diagnostics,
+        reference_ball_diagnostics=reference_diagnostics,
+        range_evidence_status=range_evidence_status,
+        timing_anchor=timing_anchor,
+        contact_frame=contact.impact_frame if contact is not None else None,
+        timestamp_source=timestamp_source,
+        camera_model=camera_check,
     )
 
 
@@ -966,12 +1445,23 @@ def select_camera_assisted_horizontal(
         if camera_deg is not None and iwr_horizontal_deg is not None
         else None
     )
-    if estimate.depth_source == "camera_size" and camera_deg is not None:
+    if estimate.confidence_tier == "low" and camera_deg is not None:
+        # a low-consensus value never outranks a plausible radar horizontal
+        if iwr_horizontal_deg is not None and abs(iwr_horizontal_deg) <= MAX_IWR_FALLBACK_ABS_DEG:
+            return HorizontalFusionDecision(
+                iwr_horizontal_deg,
+                "radar",
+                iwr_confidence,
+                "camera_low_consensus_iwr_preferred",
+                iwr_horizontal_deg,
+                camera_deg,
+                delta,
+            )
         return HorizontalFusionDecision(
             camera_deg,
-            "camera_only_experimental",
-            0.30,
-            "camera_only_experimental",
+            "camera_low_consensus",
+            0.15,
+            "camera_low_consensus",
             iwr_horizontal_deg,
             camera_deg,
             delta,

@@ -32,7 +32,9 @@ strategy. It requires OPS243-A firmware v1.3.2 or newer in the 1.3 release
 train, uses the tested 30 ksps configuration, and defaults to `S#6`; see
 the [Internal Hardware Trigger guide](../hardware-trigger.md) for its command
 ordering, re-arm behavior, and Raspberry Pi validation checklist. The sound
-path and its defaults remain unchanged.
+path and its defaults remain unchanged. It is currently OPS-only: OpenFlight
+rejects it with IWR6843 or camera capture because no timely shared auxiliary
+trigger edge has been qualified.
 
 ## Current defaults
 

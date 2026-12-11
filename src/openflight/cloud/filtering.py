@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .. import __version__
+from ..shot_updates import SHOT_DETECTED, SHOT_UPDATED, merge_shot_update
 
 CLIENT_VERSION = __version__
 
@@ -142,6 +143,9 @@ def _filter_entries(
     Captures the ``session_uuid`` from ``session_start`` during the same pass
     so we don't need a second read to resolve the upload id.
 
+    A late ``shot_updated`` is merged into its shot's kept ``shot_detected``
+    line (an oversize result keeps the first and counts in ``dropped_oversize``).
+
     In ``raw_mode`` every type except ``RAW_EXCLUDED_TYPES`` is kept, and the
     ``iwr6843_capture`` entries are collected as the shot's dump files.
     """
@@ -151,13 +155,35 @@ def _filter_entries(
     embedded_uuid = ""
     captures: Dict[int, CaptureRef] = {}
     max_line_bytes = MAX_RAW_LINE_BYTES if raw_mode else MAX_LINE_BYTES
+    shot_line_index: Dict[int, int] = {}
 
     for raw, entry in _iter_entries(lines):
         entry_type = entry.get("type")
-        if entry_type == "session_start" and not embedded_uuid:
-            session_uuid = entry.get("session_uuid")
-            if session_uuid:
-                embedded_uuid = str(session_uuid).lower()
+        if entry_type == "session_start":
+            shot_line_index = {}
+            if not embedded_uuid and entry.get("session_uuid"):
+                embedded_uuid = str(entry["session_uuid"]).lower()
+        number = entry.get("shot_number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            number = None
+        if entry_type == SHOT_UPDATED and number is not None:
+            index = shot_line_index.get(number)
+            base = (
+                json.loads(kept_lines[index])
+                if index is not None
+                else {"ts": entry.get("ts"), "type": SHOT_DETECTED}
+            )
+            final = json.dumps(merge_shot_update(base, entry))
+            if len(final.encode("utf-8")) > max_line_bytes:
+                dropped_oversize += 1
+            elif index is not None:
+                kept_lines[index] = final
+            else:
+                shot_line_index[number] = len(kept_lines)
+                kept_lines.append(final)
+                kept_type_counts[SHOT_DETECTED] = kept_type_counts.get(SHOT_DETECTED, 0) + 1
+            if not raw_mode:
+                continue
         if raw_mode:
             if not isinstance(entry_type, str) or entry_type in RAW_EXCLUDED_TYPES:
                 continue
@@ -170,6 +196,8 @@ def _filter_entries(
         if len(raw.encode("utf-8")) > max_line_bytes:
             dropped_oversize += 1
             continue
+        if entry_type == SHOT_DETECTED and number is not None:
+            shot_line_index[number] = len(kept_lines)
         kept_lines.append(raw)
         kept_type_counts[entry_type] = kept_type_counts.get(entry_type, 0) + 1
 

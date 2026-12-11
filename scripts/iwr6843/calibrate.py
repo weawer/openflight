@@ -147,7 +147,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "CAD)",
     )
     parser.add_argument("--tilt-deg", type=float, default=None, help="Measured mount tilt")
-    parser.add_argument("--radar-height-m", type=float, default=None, help="Antenna center height")
+    parser.add_argument(
+        "--radar-height-m",
+        type=float,
+        default=None,
+        help="Single radar height, read as the RX-row centre of a +90 deg board (legacy)",
+    )
     parser.add_argument("--ball-height-m", type=float, default=0.040, help="Ball center height")
     parser.add_argument(
         "--tx-order",

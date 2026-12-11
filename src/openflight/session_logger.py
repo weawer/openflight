@@ -9,13 +9,15 @@ import json
 import logging
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
 from .launch_monitor import Shot
+from .runtime_provenance import capture_runtime_provenance
 
 # Version of the session JSONL format itself. Bump on breaking changes to
 # entry structure; additive changes (new fields, new entry types) do not
@@ -43,6 +45,7 @@ class SessionMetadata:
     session_uuid: str = ""
     format_version: int = SESSION_FORMAT_VERSION
     app_version: str = ""
+    runtime_provenance: Optional[Dict[str, Any]] = None
 
 
 class SessionLogger:
@@ -64,7 +67,11 @@ class SessionLogger:
     DEFAULT_LOG_DIR = Path.home() / "openflight_sessions"
 
     def __init__(
-        self, log_dir: Optional[Path] = None, location: str = "range", enabled: bool = True
+        self,
+        log_dir: Optional[Path] = None,
+        location: str = "range",
+        enabled: bool = True,
+        provenance_collector: Optional[Callable[[Path, str], Dict[str, Any]]] = None,
     ):
         """
         Initialize session logger.
@@ -77,8 +84,10 @@ class SessionLogger:
         self.log_dir = Path(log_dir) if log_dir else self.DEFAULT_LOG_DIR
         self.location = location
         self.enabled = enabled
+        self._provenance_collector = provenance_collector or capture_runtime_provenance
 
         self._session_id: Optional[str] = None
+        self._session_uuid: Optional[str] = None
         self._session_file: Optional[Any] = None
         self._session_path: Optional[Path] = None
         self._raw_path: Optional[Path] = None
@@ -139,19 +148,31 @@ class SessionLogger:
         session_filename = f"session_{self._session_id}_{self.location}.jsonl"
         raw_filename = f"radar_raw_{self._session_id}.log"
 
-        self._session_path = self.log_dir / session_filename
-        self._raw_path = self.log_dir / raw_filename
-
-        # Open log files
-        self._session_file = open(self._session_path, "w")
-
+        session_path = self.log_dir / session_filename
+        raw_path = self.log_dir / raw_filename
         # Setup raw radar logging to file
+        self._session_path = session_path
+        self._raw_path = raw_path
         self._setup_raw_logging()
 
         # Reset stats
         self._stats = {k: 0 for k in self._stats}
 
         # Write session start entry
+        session_uuid = str(uuid.uuid4())
+        try:
+            runtime_provenance = self._provenance_collector(self.log_dir, session_uuid)
+        except Exception as exc:  # Provenance must never interrupt acquisition.
+            runtime_provenance = {
+                "schema_version": 1,
+                "scope": "Runtime provenance was requested at session startup.",
+                "limitations": [
+                    "Runtime provenance collection failed before a snapshot was saved."
+                ],
+                "repository": {"status": "unavailable", "reason": str(exc)},
+                "source_snapshot": {"status": "unavailable", "reason": str(exc)},
+            }
+
         metadata = SessionMetadata(
             session_id=self._session_id,
             start_time=timestamp.isoformat(),
@@ -162,12 +183,32 @@ class SessionLogger:
             config=config or {},
             mode=mode,
             trigger_type=trigger_type,
-            session_uuid=str(uuid.uuid4()),
+            session_uuid=session_uuid,
             format_version=SESSION_FORMAT_VERSION,
             app_version=__version__,
+            runtime_provenance=runtime_provenance,
         )
 
-        self._write_entry("session_start", asdict(metadata))
+        started_at_utc = datetime.now().astimezone().astimezone(timezone.utc).isoformat()
+        session_start = (
+            json.dumps(
+                {
+                    "ts": datetime.now().isoformat(),
+                    "started_at_utc": started_at_utc,
+                    "type": "session_start",
+                    **asdict(metadata),
+                }
+            )
+            + "\n"
+        )
+        with self._write_lock:
+            if self._session_file:
+                self._session_file.close()
+            session_file = open(session_path, "w", encoding="utf-8")
+            self._session_file = session_file
+            self._session_uuid = session_uuid
+            session_file.write(session_start)
+            session_file.flush()
 
         print(f"[SESSION] Started logging: {self._session_path}")
         print(f"[SESSION] Mode: {mode}" + (f" (trigger: {trigger_type})" if trigger_type else ""))
@@ -214,6 +255,11 @@ class SessionLogger:
             entry.update(summary)
         self._write_entry("ops_clock_sync", entry)
 
+    def log_ops_capture_evidence(self, evidence: Dict[str, Any]):
+        """Retain original dump evidence before shot acceptance and radar re-arm."""
+        if self.enabled:
+            self._write_entry("ops_capture_evidence", evidence)
+
     def _setup_raw_logging(self):
         """Configure Python logging for raw radar data."""
         # Remove existing handlers
@@ -257,6 +303,7 @@ class SessionLogger:
             if self._session_file:
                 self._session_file.close()
                 self._session_file = None
+            self._session_uuid = None
 
         # Remove logging handlers
         for handler in self._raw_logger.handlers[:]:
@@ -268,6 +315,28 @@ class SessionLogger:
 
         print(f"[SESSION] Ended. Total shots: {self._stats['shots_detected']}")
         print(f"[SESSION] Logs saved to: {self._session_path}")
+
+    @contextmanager
+    def frozen_evidence(self):
+        """Flush and exclude both JSONL and raw logging without closing the owner."""
+        handlers = sorted(set(self._raw_logger.handlers + self._radar_logger.handlers), key=id)
+        if not self._write_lock.acquire(blocking=False):
+            raise RuntimeError("Session evidence writer is busy")
+        acquired = []
+        try:
+            for handler in handlers:
+                if handler.lock is None or not handler.lock.acquire(blocking=False):
+                    raise RuntimeError("Raw evidence writer is busy")
+                acquired.append(handler)
+            if self._session_file:
+                self._session_file.flush()
+            for handler in handlers:
+                handler.flush()
+            yield
+        finally:
+            for handler in reversed(acquired):
+                handler.release()
+            self._write_lock.release()
 
     def _write_entry(self, entry_type: str, data: Dict[str, Any]):
         """Write a log entry to the session file.
@@ -293,19 +362,164 @@ class SessionLogger:
         self,
         shot: Shot,
         pipeline_ms: Optional[Dict] = None,
-    ):
+        *,
+        expected_session_uuid: Optional[str] = None,
+    ) -> bool:
         """Log a shot using the canonical raw shot schema."""
         if not self.enabled:
-            return
+            return False
 
-        self._stats["shots_detected"] += 1
+        data = self._shot_entry_data(shot, pipeline_ms)
+        with self._write_lock:
+            if not self._session_file or (
+                expected_session_uuid is not None and self._session_uuid != expected_session_uuid
+            ):
+                return False
+            self._stats["shots_detected"] += 1
+            if data["shot_number"] is None:
+                data["shot_number"] = self._stats["shots_detected"]
+            line = (
+                json.dumps({"ts": datetime.now().isoformat(), "type": "shot_detected", **data})
+                + "\n"
+            )
+            self._session_file.write(line)
+            self._session_file.flush()
+            return True
+
+    def log_shot_update(
+        self,
+        shot: Shot,
+        pipeline_ms: Optional[Dict] = None,
+        *,
+        update: Dict[str, Any],
+        expected_session_uuid: Optional[str] = None,
+    ) -> bool:
+        """Log a fuller version of a logged shot (``shot_updated``); never counted as another."""
+        if not self.enabled:
+            return False
+        if isinstance(shot.shot_number, bool) or not isinstance(shot.shot_number, int):
+            return False
+        if shot.shot_number <= 0:
+            return False
+
+        data = self._shot_entry_data(shot, pipeline_ms)
+        line = (
+            json.dumps(
+                {"ts": datetime.now().isoformat(), "type": "shot_updated", **data, "update": update}
+            )
+            + "\n"
+        )
+        with self._write_lock:
+            if not self._session_file or (
+                expected_session_uuid is not None and self._session_uuid != expected_session_uuid
+            ):
+                return False
+            self._session_file.write(line)
+            self._session_file.flush()
+            return True
+
+    @staticmethod
+    def _shot_entry_data(shot: Shot, pipeline_ms: Optional[Dict]) -> Dict[str, Any]:
+        """The canonical raw shot schema shared by shot_detected and shot_updated."""
         data = shot.to_dict()
-        if data["shot_number"] is None:
-            data["shot_number"] = self._stats["shots_detected"]
         if pipeline_ms is not None:
             data["pipeline_ms"] = pipeline_ms
+            monotonic_stages = {
+                stage: "host_monotonic" for stage in pipeline_ms if stage != "initial_ui"
+            }
+            data["pipeline_timing"] = {
+                "schema_version": 1,
+                "legacy": True,
+                "authoritative_contract": "stage_timing",
+                "clock_domains": {
+                    "initial_ui": "host_epoch_difference",
+                    **monotonic_stages,
+                },
+                "definitions": {
+                    "initial_ui": (
+                        "legacy inferred-impact wall difference to initial server WebSocket "
+                        "emit return; does not include browser rendering, receive, or paint"
+                    ),
+                    "iwr6843": (
+                        "legacy aggregate IWR server operation; not UART transport duration"
+                    ),
+                    "camera_capture": "camera association wait, overlapped with IWR when enabled",
+                    "camera_wait": "non-overlapped wait after radar stages",
+                    "enrichment": "optional-hardware worker elapsed time",
+                },
+                "unavailable": {
+                    "browser_receive": "not instrumented",
+                    "browser_paint": "not instrumented",
+                },
+            }
+        return data
 
-        self._write_entry("shot_detected", data)
+    def log_shot_pinned(
+        self,
+        expected_session_uuid: str,
+        shot: Shot,
+        pipeline_ms: Optional[Dict] = None,
+    ) -> bool:
+        """Write a shot only while the session pinned at admission remains active."""
+        return self.log_shot(
+            shot,
+            pipeline_ms,
+            expected_session_uuid=expected_session_uuid,
+        )
+
+    def log_shot_publication(
+        self,
+        expected_session_uuid: str,
+        evidence: Dict[str, Any],
+    ) -> bool:
+        """Persist post-emit timing evidence without counting another shot."""
+        if (
+            not self.enabled
+            or evidence.get("session_uuid") != expected_session_uuid
+            or not isinstance(evidence.get("shot_number"), int)
+            or evidence["shot_number"] <= 0
+        ):
+            return False
+        line = (
+            json.dumps(
+                {"ts": datetime.now().isoformat(), "type": "shot_publication", **evidence},
+                allow_nan=False,
+            )
+            + "\n"
+        )
+        with self._write_lock:
+            if not self._session_file or self._session_uuid != expected_session_uuid:
+                return False
+            self._session_file.write(line)
+            self._session_file.flush()
+            return True
+
+    @property
+    def active_session_uuid(self) -> Optional[str]:
+        """Return the UUID only while its session file remains writable."""
+        with self._write_lock:
+            return self._session_uuid if self._session_file else None
+
+    def log_pinned(self, entry_type: str, expected_session_uuid: str, data: Dict[str, Any]) -> bool:
+        """Write one strict-JSON entry only to the session pinned at shot admission."""
+        if not self.enabled:
+            return False
+        line = (
+            json.dumps(
+                {"ts": datetime.now().isoformat(), "type": entry_type, **data}, allow_nan=False
+            )
+            + "\n"
+        )
+        with self._write_lock:
+            if not self._session_file or self._session_uuid != expected_session_uuid:
+                return False
+            self._session_file.write(line)
+            self._session_file.flush()
+            return True
+
+    def log_shot_enrichment(self, expected_session_uuid: str, lifecycle: Dict[str, Any]) -> bool:
+        """Record deadline continuation and how each late enrichment result was applied."""
+        return self.log_pinned("shot_enrichment", expected_session_uuid, lifecycle)
 
     def log_camera_capture(
         self,
@@ -335,6 +549,28 @@ class SessionLogger:
                 "capture_path": capture_path,
                 "capture_error": capture_error,
                 "metadata": metadata or {},
+            },
+        )
+
+    def log_camera_trigger_rejected(
+        self,
+        *,
+        trigger_timestamp: float,
+        reason: str,
+        detail: Optional[str] = None,
+        pending_saves: Optional[int] = None,
+    ):
+        """Log a trigger edge the camera refused, with the reason, even without a shot."""
+        if not self.enabled:
+            return
+
+        self._write_entry(
+            "camera_trigger_rejected",
+            {
+                "trigger_timestamp": trigger_timestamp,
+                "reason": reason,
+                "detail": detail,
+                "pending_saves": pending_saves,
             },
         )
 
@@ -381,8 +617,25 @@ class SessionLogger:
         club_path: Optional[Dict] = None,
         temperature_report: Optional[Dict[str, Any]] = None,
         fire_record: Optional[Dict[str, Any]] = None,
+        runtime_config: Optional[Dict[str, Any]] = None,
+        runtime_config_sha256: Optional[str] = None,
+        launch_range: Optional[Dict[str, Any]] = None,
+        ball_range: Optional[Dict[str, Any]] = None,
+        gate_event: Optional[Dict[str, Any]] = None,
+        partial_capture: Optional[Dict[str, Any]] = None,
+        dump_transfer_timing: Optional[Dict[str, Any]] = None,
+        gate_to_request_ns: Optional[int] = None,
+        gate_to_request_uncertainty_ns: Optional[int] = None,
     ):
-        """Log the TI raw-dump reference and complete LCMF evidence.
+        """Log the TI raw-dump reference and complete LCMF evidence, with the shot's IWR ranges.
+
+        ``capture_path`` only ever names a complete dump. A transfer that failed
+        keeps its bytes in ``partial_capture`` (a ``.partial.l3dump`` path, its
+        bytes, the size its header declares, ``complete``), never in the capture.
+        ``dump_transfer_timing`` holds the transfer's absolute host monotonic marks
+        (``request_written_ns`` .. ``cli_ready_ns``); ``gate_to_request_ns`` is the
+        request after the GATE's kernel tick interval midpoint, +- the interval's
+        half-width ``gate_to_request_uncertainty_ns``.
 
         ``fire_record`` is the dump's fire record (firmware 1.0.5): why the
         self-trigger fired.
@@ -402,6 +655,8 @@ class SessionLogger:
                 ),
                 "capture_path": capture_path,
                 "capture_bytes": capture_bytes,
+                "capture_complete": capture_error is None and capture_bytes > 0,
+                "partial_capture": partial_capture,
                 "dump_duration_s": dump_duration_s,
                 "capture_error": capture_error,
                 "ball_speed_source": "ops243",
@@ -410,6 +665,14 @@ class SessionLogger:
                 "club_path": club_path,
                 "temperature_report": temperature_report,
                 "fire_record": fire_record,
+                "runtime_config": runtime_config,
+                "launch_range": launch_range,
+                "ball_range": ball_range,
+                "gate_event": gate_event,
+                "dump_transfer_timing": dump_transfer_timing,
+                "gate_to_request_ns": gate_to_request_ns,
+                "gate_to_request_uncertainty_ns": gate_to_request_uncertainty_ns,
+                "runtime_config_sha256": runtime_config_sha256,
             },
         )
 
@@ -424,6 +687,11 @@ class SessionLogger:
         if not self.enabled:
             return
         self._write_entry("late_window", {"shot_number": shot_number, **record})
+
+    def log_event(self, entry_type: str, data: Dict[str, Any]) -> None:
+        """Log one named event with its data (a target line moving, a face photo)."""
+        if self.enabled:
+            self._write_entry(entry_type, data)
 
     def log_config_change(self, config: Dict[str, Any], source: str = "user"):
         """Log a radar configuration change."""
@@ -452,10 +720,33 @@ class SessionLogger:
         self._write_entry(
             "sim_send",
             {
+                "sent": True,
                 "target": target,
                 "shot_number": shot_number,
                 "provenance": provenance,
                 "values": values or {},
+            },
+        )
+
+    def log_sim_not_sent(
+        self,
+        targets: List[str],
+        reason: str,
+        missing: List[str],
+        shot_timestamp: str,
+    ):
+        """Log a shot withheld from the simulators, with the reason; no shot number is spent."""
+        if not self.enabled:
+            return
+
+        self._write_entry(
+            "sim_send",
+            {
+                "sent": False,
+                "targets": list(targets),
+                "reason": reason,
+                "missing": list(missing),
+                "shot_timestamp": shot_timestamp,
             },
         )
 
@@ -522,8 +813,9 @@ class SessionLogger:
         ball_speed_mph: Optional[float] = None,
         club_speed_mph: Optional[float] = None,
         spin_rpm: Optional[float] = None,
-        carry_yards: Optional[float] = None,
+        table_carry_estimate_yards: Optional[float] = None,
         latency_ms: Optional[float] = None,
+        stage_timing: Optional[Dict] = None,
     ):
         """Log the single enriched event for one physical trigger."""
         if not self.enabled:
@@ -557,8 +849,10 @@ class SessionLogger:
                 "ball_speed_mph": ball_speed_mph,
                 "club_speed_mph": club_speed_mph,
                 "spin_rpm": spin_rpm,
-                "carry_yards": carry_yards,
+                # a diagnostic: the ball-speed table at detection, not the shot's carry
+                "table_carry_estimate_yards": table_carry_estimate_yards,
                 "latency_ms": latency_ms,
+                "stage_timing": stage_timing,
             },
         )
 
@@ -610,6 +904,10 @@ class SessionLogger:
         trigger_timestamp_source: Optional[str] = None,
         clock_sync_offset_s: Optional[float] = None,
         post_trigger_duration_ms: Optional[float] = None,
+        processor_config: Optional[Dict] = None,
+        stage_timing: Optional[Dict] = None,
+        capture_id: Optional[str] = None,
+        trigger_type: Optional[str] = None,
     ):
         """
         Log raw rolling buffer capture data for offline analysis.
@@ -636,7 +934,9 @@ class SessionLogger:
             impact_first_ball_timestamp_ms: First ball-like frame start time
             impact_first_ball_center_ms: First ball-like frame center time
             impact_min_transition_delta_mph: Minimum speed jump for transition
-            trigger_latency_ms: Edge-to-S! latency (ms)
+            trigger_latency_ms: Whole trigger-strategy wall duration (ms), including idle wait
+            stage_timing: Versioned monotonic duration/provenance contract
+            capture_id: Join to the original ops_capture_evidence entry, when available
             smash_factor: Ball speed / club speed ratio
             spin_rpm: Detected spin rate in RPM
             spin_confidence: Confidence of spin detection (0-1)
@@ -679,6 +979,8 @@ class SessionLogger:
             "rolling_buffer_capture",
             {
                 "shot_number": shot_number,
+                "capture_id": capture_id,
+                "trigger_type": trigger_type,
                 "sample_time": sample_time,
                 "trigger_time": trigger_time,
                 "trigger_offset_ms": trigger_offset_ms,
@@ -703,6 +1005,7 @@ class SessionLogger:
                 "impact_first_ball_center_ms": impact_first_ball_center_ms,
                 "impact_min_transition_delta_mph": impact_min_transition_delta_mph,
                 "trigger_latency_ms": trigger_latency_ms,
+                "stage_timing": stage_timing,
                 "first_byte_timestamp": first_byte_timestamp,
                 "trigger_timestamp": trigger_timestamp,
                 "trigger_timestamp_source": trigger_timestamp_source,
@@ -721,6 +1024,10 @@ class SessionLogger:
                 ),
                 "clock_sync_offset_s": clock_sync_offset_s,
                 "post_trigger_duration_ms": post_trigger_duration_ms,
+                "processor_config": processor_config,
+                "processor_config_sha256": (
+                    processor_config.get("sha256") if isinstance(processor_config, dict) else None
+                ),
                 "smash_factor": smash_factor,
                 "spin_rpm": spin_rpm,
                 "spin_confidence": spin_confidence,

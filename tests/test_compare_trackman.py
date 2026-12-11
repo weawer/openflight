@@ -18,14 +18,20 @@ import compare_trackman as ct  # noqa: E402  pylint: disable=wrong-import-positi
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def _write_openflight_jsonl(path: Path, shots: list) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         for shot in shots:
-            fh.write(json.dumps({
-                "type": "shot_detected",
-                "timestamp": shot["timestamp"],
-                "data": {k: v for k, v in shot.items() if k != "timestamp"},
-            }) + "\n")
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "shot_detected",
+                        "timestamp": shot["timestamp"],
+                        "data": {k: v for k, v in shot.items() if k != "timestamp"},
+                    }
+                )
+                + "\n"
+            )
 
 
 def _write_trackman_csv(path: Path, headers: list, rows: list) -> None:
@@ -40,19 +46,23 @@ def _write_trackman_csv(path: Path, headers: list, rows: list) -> None:
 # Club name normalization
 # ---------------------------------------------------------------------------
 
+
 class TestNormalizeClub:
-    @pytest.mark.parametrize("raw,expected", [
-        ("7-iron", "7-iron"),
-        ("7 iron", "7-iron"),
-        ("7i",     "7-iron"),
-        ("Iron 7", "7-iron"),
-        ("Driver", "driver"),
-        ("DRV",    "driver"),
-        ("PW",     "pw"),
-        ("Pitching Wedge", "pw"),
-        ("3-wood", "3-wood"),
-        ("3W",     "3-wood"),
-    ])
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("7-iron", "7-iron"),
+            ("7 iron", "7-iron"),
+            ("7i", "7-iron"),
+            ("Iron 7", "7-iron"),
+            ("Driver", "driver"),
+            ("DRV", "driver"),
+            ("PW", "pw"),
+            ("Pitching Wedge", "pw"),
+            ("3-wood", "3-wood"),
+            ("3W", "3-wood"),
+        ],
+    )
     def test_aliases_normalize_to_canonical(self, raw, expected):
         assert ct.normalize_club(raw) == expected
 
@@ -65,12 +75,21 @@ class TestNormalizeClub:
 # Header alias map
 # ---------------------------------------------------------------------------
 
+
 class TestHeaderAliases:
     def test_standard_headers_resolve(self):
-        headers = ["Shot Number", "Date/Time", "Club",
-                   "Ball Speed (mph)", "Club Speed (mph)",
-                   "Launch Angle", "Launch Direction",
-                   "Spin Rate", "Carry Distance", "Smash Factor"]
+        headers = [
+            "Shot Number",
+            "Date/Time",
+            "Club",
+            "Ball Speed (mph)",
+            "Club Speed (mph)",
+            "Launch Angle",
+            "Launch Direction",
+            "Spin Rate",
+            "Carry Distance",
+            "Smash Factor",
+        ]
         col_map = ct._build_column_map(headers)
         assert col_map["ball_speed_mph"] == "Ball Speed (mph)"
         assert col_map["club_speed_mph"] == "Club Speed (mph)"
@@ -78,12 +97,34 @@ class TestHeaderAliases:
         assert col_map["launch_angle_horizontal"] == "Launch Direction"
         assert col_map["spin_rpm"] == "Spin Rate"
         assert col_map["carry_yards"] == "Carry Distance"
+        assert ct._build_column_map(["Club Path", "Attack Angle"]) == {
+            "club_path_deg": "Club Path",
+            "attack_angle_deg": "Attack Angle",
+        }
+
+    def test_delivery_fields_load_from_trackman_export(self, tmp_path):
+        path = tmp_path / "delivery.csv"
+        _write_trackman_csv(
+            path,
+            ["Shot Number", "Club", "Club Path", "Attack Angle"],
+            [{"Shot Number": "1", "Club": "7-iron", "Club Path": "-2.4", "Attack Angle": "-4.1"}],
+        )
+        shot = ct.load_trackman(path)[0]
+        assert shot.club_path_deg == pytest.approx(-2.4)
+        assert shot.attack_angle_deg == pytest.approx(-4.1)
 
     def test_alternate_headers_resolve(self):
-        headers = ["Shot", "Time", "Club Type",
-                   "BallSpeed", "ClubSpeed",
-                   "Launch Angle V", "Side Angle",
-                   "Total Spin", "Carry"]
+        headers = [
+            "Shot",
+            "Time",
+            "Club Type",
+            "BallSpeed",
+            "ClubSpeed",
+            "Launch Angle V",
+            "Side Angle",
+            "Total Spin",
+            "Carry",
+        ]
         col_map = ct._build_column_map(headers)
         assert col_map["ball_speed_mph"] == "BallSpeed"
         assert col_map["launch_angle_vertical"] == "Launch Angle V"
@@ -107,19 +148,36 @@ class TestHeaderAliases:
 # Trackman CSV loading + unit conversion
 # ---------------------------------------------------------------------------
 
+
 class TestLoadTrackman:
     def test_basic_load(self, tmp_path):
         path = tmp_path / "tm.csv"
         _write_trackman_csv(
             path,
-            ["Shot Number", "Date/Time", "Club",
-             "Ball Speed (mph)", "Club Speed (mph)",
-             "Launch Angle", "Launch Direction", "Spin Rate", "Carry"],
-            [{"Shot Number": "1", "Date/Time": "2026-05-06 10:00:00",
-              "Club": "7-iron", "Ball Speed (mph)": "120.5",
-              "Club Speed (mph)": "85.0", "Launch Angle": "17.5",
-              "Launch Direction": "-1.2", "Spin Rate": "6800",
-              "Carry": "165.3"}],
+            [
+                "Shot Number",
+                "Date/Time",
+                "Club",
+                "Ball Speed (mph)",
+                "Club Speed (mph)",
+                "Launch Angle",
+                "Launch Direction",
+                "Spin Rate",
+                "Carry",
+            ],
+            [
+                {
+                    "Shot Number": "1",
+                    "Date/Time": "2026-05-06 10:00:00",
+                    "Club": "7-iron",
+                    "Ball Speed (mph)": "120.5",
+                    "Club Speed (mph)": "85.0",
+                    "Launch Angle": "17.5",
+                    "Launch Direction": "-1.2",
+                    "Spin Rate": "6800",
+                    "Carry": "165.3",
+                }
+            ],
         )
         shots = ct.load_trackman(path)
         assert len(shots) == 1
@@ -135,8 +193,14 @@ class TestLoadTrackman:
         _write_trackman_csv(
             path,
             ["Shot Number", "Date/Time", "Club", "Ball Speed (kph)"],
-            [{"Shot Number": "1", "Date/Time": "2026-05-06 10:00:00",
-              "Club": "driver", "Ball Speed (kph)": "240.0"}],
+            [
+                {
+                    "Shot Number": "1",
+                    "Date/Time": "2026-05-06 10:00:00",
+                    "Club": "driver",
+                    "Ball Speed (kph)": "240.0",
+                }
+            ],
         )
         shots = ct.load_trackman(path)
         # 240 kph = 149.13 mph
@@ -170,11 +234,7 @@ class TestLoadTrackman:
         """The units row contains bracketed unit labels and no numeric
         values — must not appear as a shot."""
         path = tmp_path / "tm.csv"
-        content = (
-            "Club,Ball Speed\r\n"
-            ",[mph]\r\n"
-            "7 Iron,120.0\r\n"
-        )
+        content = "Club,Ball Speed\r\n,[mph]\r\n7 Iron,120.0\r\n"
         path.write_text(content, encoding="utf-8", newline="")
         shots = ct.load_trackman(path)
         assert len(shots) == 1
@@ -185,8 +245,14 @@ class TestLoadTrackman:
         _write_trackman_csv(
             path,
             ["Shot Number", "Date/Time", "Club", "Carry (m)"],
-            [{"Shot Number": "1", "Date/Time": "2026-05-06 10:00:00",
-              "Club": "7-iron", "Carry (m)": "150"}],
+            [
+                {
+                    "Shot Number": "1",
+                    "Date/Time": "2026-05-06 10:00:00",
+                    "Club": "7-iron",
+                    "Carry (m)": "150",
+                }
+            ],
         )
         shots = ct.load_trackman(path)
         # 150 m = 164 yards
@@ -197,20 +263,29 @@ class TestLoadTrackman:
 # OpenFlight JSONL loading
 # ---------------------------------------------------------------------------
 
+
 class TestLoadOpenflight:
     def test_loads_only_shot_detected(self, tmp_path):
         path = tmp_path / "of.jsonl"
         with open(path, "w") as fh:
             fh.write(json.dumps({"type": "session_start"}) + "\n")
-            fh.write(json.dumps({
-                "type": "shot_detected",
-                "timestamp": "2026-05-06T10:00:00",
-                "data": {"shot_number": 1, "club": "7-iron",
-                         "ball_speed_mph": 121.0,
-                         "estimated_carry_yards": 160.0,
-                         "launch_angle_vertical": 18.2,
-                         "launch_angle_horizontal": 0.5},
-            }) + "\n")
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "shot_detected",
+                        "timestamp": "2026-05-06T10:00:00",
+                        "data": {
+                            "shot_number": 1,
+                            "club": "7-iron",
+                            "ball_speed_mph": 121.0,
+                            "estimated_carry_yards": 160.0,
+                            "launch_angle_vertical": 18.2,
+                            "launch_angle_horizontal": 0.5,
+                        },
+                    }
+                )
+                + "\n"
+            )
             fh.write(json.dumps({"type": "iq_reading"}) + "\n")
         shots = ct.load_openflight(path)
         assert len(shots) == 1
@@ -223,24 +298,39 @@ class TestLoadOpenflight:
 # Pairing
 # ---------------------------------------------------------------------------
 
+
 def _of(num, club, ball, ts, **kw):
-    return ct.Shot(source="of", shot_number=num,
-                   timestamp=datetime.fromisoformat(ts),
-                   club=ct.normalize_club(club), ball_speed_mph=ball, **kw)
+    return ct.Shot(
+        source="of",
+        shot_number=num,
+        timestamp=datetime.fromisoformat(ts),
+        club=ct.normalize_club(club),
+        ball_speed_mph=ball,
+        **kw,
+    )
 
 
 def _tm(num, club, ball, ts, **kw):
-    return ct.Shot(source="tm", shot_number=num,
-                   timestamp=datetime.fromisoformat(ts),
-                   club=ct.normalize_club(club), ball_speed_mph=ball, **kw)
+    return ct.Shot(
+        source="tm",
+        shot_number=num,
+        timestamp=datetime.fromisoformat(ts),
+        club=ct.normalize_club(club),
+        ball_speed_mph=ball,
+        **kw,
+    )
 
 
 class TestPairShots:
     def test_one_to_one_chronological(self):
-        of = [_of(1, "7-iron", 120, "2026-05-06T10:00:00"),
-              _of(2, "7-iron", 122, "2026-05-06T10:01:00")]
-        tm = [_tm(1, "7-iron", 121, "2026-05-06T10:00:01"),
-              _tm(2, "7-iron", 123, "2026-05-06T10:01:01")]
+        of = [
+            _of(1, "7-iron", 120, "2026-05-06T10:00:00"),
+            _of(2, "7-iron", 122, "2026-05-06T10:01:00"),
+        ]
+        tm = [
+            _tm(1, "7-iron", 121, "2026-05-06T10:00:01"),
+            _tm(2, "7-iron", 123, "2026-05-06T10:01:01"),
+        ]
         pairs = ct.pair_shots(of, tm)
         assert len(pairs) == 2
         assert all(p.match_quality == "good" for p in pairs)
@@ -256,8 +346,10 @@ class TestPairShots:
         assert "30" in pairs[0].notes  # reports the delta
 
     def test_unmatched_openflight_extra(self):
-        of = [_of(1, "7-iron", 120, "2026-05-06T10:00:00"),
-              _of(2, "7-iron", 122, "2026-05-06T10:01:00")]
+        of = [
+            _of(1, "7-iron", 120, "2026-05-06T10:00:00"),
+            _of(2, "7-iron", 122, "2026-05-06T10:01:00"),
+        ]
         tm = [_tm(1, "7-iron", 121, "2026-05-06T10:00:01")]
         pairs = ct.pair_shots(of, tm)
         assert len(pairs) == 2
@@ -267,8 +359,10 @@ class TestPairShots:
 
     def test_unmatched_trackman_extra(self):
         of = [_of(1, "7-iron", 120, "2026-05-06T10:00:00")]
-        tm = [_tm(1, "7-iron", 121, "2026-05-06T10:00:01"),
-              _tm(2, "7-iron", 123, "2026-05-06T10:01:01")]
+        tm = [
+            _tm(1, "7-iron", 121, "2026-05-06T10:00:01"),
+            _tm(2, "7-iron", 123, "2026-05-06T10:01:01"),
+        ]
         pairs = ct.pair_shots(of, tm)
         assert len(pairs) == 2
         assert pairs[1].match_quality == "unmatched_trackman"
@@ -277,12 +371,16 @@ class TestPairShots:
     def test_grouping_by_club_independent(self):
         # 7i and driver are paired independently — interleaved input
         # order shouldn't matter as long as per-club order is correct.
-        of = [_of(1, "driver", 165, "2026-05-06T10:00:00"),
-              _of(2, "7-iron", 120, "2026-05-06T10:01:00"),
-              _of(3, "driver", 167, "2026-05-06T10:02:00")]
-        tm = [_tm(1, "7-iron", 121, "2026-05-06T10:01:01"),
-              _tm(2, "driver", 166, "2026-05-06T10:00:01"),
-              _tm(3, "driver", 168, "2026-05-06T10:02:01")]
+        of = [
+            _of(1, "driver", 165, "2026-05-06T10:00:00"),
+            _of(2, "7-iron", 120, "2026-05-06T10:01:00"),
+            _of(3, "driver", 167, "2026-05-06T10:02:00"),
+        ]
+        tm = [
+            _tm(1, "7-iron", 121, "2026-05-06T10:01:01"),
+            _tm(2, "driver", 166, "2026-05-06T10:00:01"),
+            _tm(3, "driver", 168, "2026-05-06T10:02:01"),
+        ]
         pairs = ct.pair_shots(of, tm)
         # All 3 should pair as "good" (ball-speed deltas all ≤ 1 mph)
         assert len([p for p in pairs if p.match_quality == "good"]) == 3
@@ -293,10 +391,14 @@ class TestPairShots:
         assert [p.of.ball_speed_mph for p in driver_pairs] == [165, 167]
 
     def test_club_filter_excludes_unwanted_clubs(self):
-        of = [_of(1, "driver", 165, "2026-05-06T10:00:00"),
-              _of(2, "7-iron", 120, "2026-05-06T10:01:00")]
-        tm = [_tm(1, "driver", 166, "2026-05-06T10:00:01"),
-              _tm(2, "7-iron", 121, "2026-05-06T10:01:01")]
+        of = [
+            _of(1, "driver", 165, "2026-05-06T10:00:00"),
+            _of(2, "7-iron", 120, "2026-05-06T10:01:00"),
+        ]
+        tm = [
+            _tm(1, "driver", 166, "2026-05-06T10:00:01"),
+            _tm(2, "7-iron", 121, "2026-05-06T10:01:01"),
+        ]
         pairs = ct.pair_shots(of, tm, club_filter=["7-iron"])
         assert len(pairs) == 1
         assert pairs[0].of.club == "7-iron"
@@ -306,12 +408,11 @@ class TestPairShots:
 # CSV output
 # ---------------------------------------------------------------------------
 
+
 class TestWriteCSV:
     def test_round_trip(self, tmp_path):
-        of = [_of(1, "7-iron", 120, "2026-05-06T10:00:00",
-                  launch_angle_vertical=18.0)]
-        tm = [_tm(1, "7-iron", 121, "2026-05-06T10:00:01",
-                  launch_angle_vertical=18.5)]
+        of = [_of(1, "7-iron", 120, "2026-05-06T10:00:00", launch_angle_vertical=18.0)]
+        tm = [_tm(1, "7-iron", 121, "2026-05-06T10:00:01", launch_angle_vertical=18.5)]
         pairs = ct.pair_shots(of, tm)
         out = tmp_path / "comparison.csv"
         ct.write_comparison_csv(pairs, out)
@@ -329,6 +430,7 @@ class TestWriteCSV:
 # ---------------------------------------------------------------------------
 # End-to-end CLI
 # ---------------------------------------------------------------------------
+
 
 class TestBallSpeedCalibrationFit:
     """The calibration printout is purely for the human; the underlying
@@ -359,12 +461,11 @@ class TestBallSpeedCalibrationFit:
         assert "not enough good ball-speed pairs" in out
 
     def test_calibration_emits_both_models(self, capsys):
-        of = [_of(i, "7-iron", 100 + 5 * i,
-                  f"2026-05-06T10:0{i:01d}:00")
-              for i in range(5)]
-        tm = [_tm(i, "7-iron", (100 + 5 * i) * 1.02 + 1.0,
-                  f"2026-05-06T10:0{i:01d}:01")
-              for i in range(5)]
+        of = [_of(i, "7-iron", 100 + 5 * i, f"2026-05-06T10:0{i:01d}:00") for i in range(5)]
+        tm = [
+            _tm(i, "7-iron", (100 + 5 * i) * 1.02 + 1.0, f"2026-05-06T10:0{i:01d}:01")
+            for i in range(5)
+        ]
         pairs = ct.pair_shots(of, tm, ball_speed_tol_mph=20.0)
         ct.print_ball_speed_calibration(pairs)
         out = capsys.readouterr().out
@@ -376,20 +477,56 @@ class TestBallSpeedCalibrationFit:
 class TestLaunchAngleCalibration:
     def test_calibration_emits_vertical_and_horizontal_models(self, capsys):
         of = [
-            _of(1, "7-iron", 120, "2026-05-06T10:00:00",
-                launch_angle_vertical=10.0, launch_angle_horizontal=-2.0),
-            _of(2, "7-iron", 121, "2026-05-06T10:01:00",
-                launch_angle_vertical=12.0, launch_angle_horizontal=0.0),
-            _of(3, "7-iron", 122, "2026-05-06T10:02:00",
-                launch_angle_vertical=14.0, launch_angle_horizontal=2.0),
+            _of(
+                1,
+                "7-iron",
+                120,
+                "2026-05-06T10:00:00",
+                launch_angle_vertical=10.0,
+                launch_angle_horizontal=-2.0,
+            ),
+            _of(
+                2,
+                "7-iron",
+                121,
+                "2026-05-06T10:01:00",
+                launch_angle_vertical=12.0,
+                launch_angle_horizontal=0.0,
+            ),
+            _of(
+                3,
+                "7-iron",
+                122,
+                "2026-05-06T10:02:00",
+                launch_angle_vertical=14.0,
+                launch_angle_horizontal=2.0,
+            ),
         ]
         tm = [
-            _tm(1, "7-iron", 120, "2026-05-06T10:00:01",
-                launch_angle_vertical=15.0, launch_angle_horizontal=-1.0),
-            _tm(2, "7-iron", 121, "2026-05-06T10:01:01",
-                launch_angle_vertical=17.0, launch_angle_horizontal=1.0),
-            _tm(3, "7-iron", 122, "2026-05-06T10:02:01",
-                launch_angle_vertical=19.0, launch_angle_horizontal=3.0),
+            _tm(
+                1,
+                "7-iron",
+                120,
+                "2026-05-06T10:00:01",
+                launch_angle_vertical=15.0,
+                launch_angle_horizontal=-1.0,
+            ),
+            _tm(
+                2,
+                "7-iron",
+                121,
+                "2026-05-06T10:01:01",
+                launch_angle_vertical=17.0,
+                launch_angle_horizontal=1.0,
+            ),
+            _tm(
+                3,
+                "7-iron",
+                122,
+                "2026-05-06T10:02:01",
+                launch_angle_vertical=19.0,
+                launch_angle_horizontal=3.0,
+            ),
         ]
         pairs = ct.pair_shots(of, tm)
         ct.print_launch_angle_calibration(pairs)
@@ -401,10 +538,8 @@ class TestLaunchAngleCalibration:
 
     def test_calibration_handles_too_few_pairs(self, capsys):
         pairs = ct.pair_shots(
-            [_of(1, "driver", 150, "2026-05-06T10:00:00",
-                 launch_angle_vertical=10.0)],
-            [_tm(1, "driver", 150, "2026-05-06T10:00:01",
-                 launch_angle_vertical=11.0)],
+            [_of(1, "driver", 150, "2026-05-06T10:00:00", launch_angle_vertical=10.0)],
+            [_tm(1, "driver", 150, "2026-05-06T10:00:01", launch_angle_vertical=11.0)],
         )
         ct.print_launch_angle_calibration(pairs)
         out = capsys.readouterr().out
@@ -417,45 +552,82 @@ class TestMainCLI:
         tm_path = tmp_path / "trackman.csv"
         out_path = tmp_path / "comparison.csv"
 
-        _write_openflight_jsonl(of_path, [
-            {"timestamp": "2026-05-06T10:00:00",
-             "shot_number": 1, "club": "7-iron",
-             "ball_speed_mph": 120.0, "club_speed_mph": 85.0,
-             "launch_angle_vertical": 18.0,
-             "launch_angle_horizontal": 0.5,
-             "spin_rpm": 6500.0,
-             "estimated_carry_yards": 160.0},
-            {"timestamp": "2026-05-06T10:01:00",
-             "shot_number": 2, "club": "driver",
-             "ball_speed_mph": 165.0, "club_speed_mph": 110.0,
-             "launch_angle_vertical": 12.0,
-             "launch_angle_horizontal": -1.0,
-             "spin_rpm": 2800.0,
-             "estimated_carry_yards": 240.0},
-        ])
+        _write_openflight_jsonl(
+            of_path,
+            [
+                {
+                    "timestamp": "2026-05-06T10:00:00",
+                    "shot_number": 1,
+                    "club": "7-iron",
+                    "ball_speed_mph": 120.0,
+                    "club_speed_mph": 85.0,
+                    "launch_angle_vertical": 18.0,
+                    "launch_angle_horizontal": 0.5,
+                    "spin_rpm": 6500.0,
+                    "estimated_carry_yards": 160.0,
+                },
+                {
+                    "timestamp": "2026-05-06T10:01:00",
+                    "shot_number": 2,
+                    "club": "driver",
+                    "ball_speed_mph": 165.0,
+                    "club_speed_mph": 110.0,
+                    "launch_angle_vertical": 12.0,
+                    "launch_angle_horizontal": -1.0,
+                    "spin_rpm": 2800.0,
+                    "estimated_carry_yards": 240.0,
+                },
+            ],
+        )
         _write_trackman_csv(
             tm_path,
-            ["Shot Number", "Date/Time", "Club",
-             "Ball Speed (mph)", "Club Speed (mph)",
-             "Launch Angle", "Launch Direction",
-             "Spin Rate", "Carry"],
-            [{"Shot Number": "1", "Date/Time": "2026-05-06 10:00:01",
-              "Club": "7-iron", "Ball Speed (mph)": "121.0",
-              "Club Speed (mph)": "85.5", "Launch Angle": "17.8",
-              "Launch Direction": "0.7", "Spin Rate": "6600",
-              "Carry": "163.0"},
-             {"Shot Number": "2", "Date/Time": "2026-05-06 10:01:01",
-              "Club": "Driver", "Ball Speed (mph)": "166.0",
-              "Club Speed (mph)": "110.5", "Launch Angle": "11.5",
-              "Launch Direction": "-0.8", "Spin Rate": "2750",
-              "Carry": "242.0"}],
+            [
+                "Shot Number",
+                "Date/Time",
+                "Club",
+                "Ball Speed (mph)",
+                "Club Speed (mph)",
+                "Launch Angle",
+                "Launch Direction",
+                "Spin Rate",
+                "Carry",
+            ],
+            [
+                {
+                    "Shot Number": "1",
+                    "Date/Time": "2026-05-06 10:00:01",
+                    "Club": "7-iron",
+                    "Ball Speed (mph)": "121.0",
+                    "Club Speed (mph)": "85.5",
+                    "Launch Angle": "17.8",
+                    "Launch Direction": "0.7",
+                    "Spin Rate": "6600",
+                    "Carry": "163.0",
+                },
+                {
+                    "Shot Number": "2",
+                    "Date/Time": "2026-05-06 10:01:01",
+                    "Club": "Driver",
+                    "Ball Speed (mph)": "166.0",
+                    "Club Speed (mph)": "110.5",
+                    "Launch Angle": "11.5",
+                    "Launch Direction": "-0.8",
+                    "Spin Rate": "2750",
+                    "Carry": "242.0",
+                },
+            ],
         )
 
-        rc = ct.main([
-            "--openflight", str(of_path),
-            "--trackman", str(tm_path),
-            "--output", str(out_path),
-        ])
+        rc = ct.main(
+            [
+                "--openflight",
+                str(of_path),
+                "--trackman",
+                str(tm_path),
+                "--output",
+                str(out_path),
+            ]
+        )
         assert rc == 0
         assert out_path.exists()
 
@@ -473,3 +645,95 @@ class TestMainCLI:
         assert "COMPARISON SUMMARY" in out
         assert "7-iron" in out
         assert "driver" in out
+
+
+class TestDeliveryAndFaceComparison:
+    """Club path, attack, face angle, face to path and spin axis reach the CSV and summary."""
+
+    def test_face_and_spin_axis_headers_resolve(self):
+        assert ct._build_column_map(["Face Angle", "Face To Path", "Spin Axis"]) == {
+            "face_angle_deg": "Face Angle",
+            "face_to_path_deg": "Face To Path",
+            "spin_axis_deg": "Spin Axis",
+        }
+
+    def test_face_and_spin_axis_load_from_trackman(self, tmp_path):
+        path = tmp_path / "face.csv"
+        _write_trackman_csv(
+            path,
+            ["Shot Number", "Club", "Club Path", "Face Angle", "Face To Path", "Spin Axis"],
+            [
+                {
+                    "Shot Number": "1",
+                    "Club": "7-iron",
+                    "Club Path": "2.0",
+                    "Face Angle": "1.5",
+                    "Face To Path": "-0.5",
+                    "Spin Axis": "-3.2",
+                }
+            ],
+        )
+        shot = ct.load_trackman(path)[0]
+        assert shot.face_angle_deg == pytest.approx(1.5)
+        assert shot.face_to_path_deg == pytest.approx(-0.5)
+        assert shot.spin_axis_deg == pytest.approx(-3.2)
+
+    def test_openflight_face_to_path_is_face_minus_path(self, tmp_path):
+        path = tmp_path / "of.jsonl"
+        _write_openflight_jsonl(
+            path,
+            [
+                {
+                    "timestamp": "2026-09-30T10:19:06",
+                    "shot_number": 2,
+                    "club": "7-iron",
+                    "ball_speed_mph": 84.2,
+                    "experimental_fused_club_path_deg": 7.77,
+                    "experimental_face_angle_deg": 6.8,
+                    "spin_axis_deg": None,
+                }
+            ],
+        )
+        shot = ct.load_openflight(path)[0]
+        assert shot.face_angle_deg == pytest.approx(6.8)
+        assert shot.face_to_path_deg == pytest.approx(6.8 - 7.77)
+        assert shot.spin_axis_deg is None
+
+    def test_delivery_and_face_deltas_reach_the_csv(self, tmp_path):
+        kw_of = dict(
+            club_path_deg=2.0,
+            attack_angle_deg=-3.0,
+            face_angle_deg=1.0,
+            face_to_path_deg=-1.0,
+            spin_axis_deg=-2.0,
+        )
+        kw_tm = dict(
+            club_path_deg=2.5,
+            attack_angle_deg=-4.0,
+            face_angle_deg=1.5,
+            face_to_path_deg=-1.0,
+            spin_axis_deg=-3.5,
+        )
+        pairs = ct.pair_shots(
+            [_of(1, "7-iron", 120, "2026-05-06T10:00:00", **kw_of)],
+            [_tm(1, "7-iron", 121, "2026-05-06T10:00:01", **kw_tm)],
+        )
+        out = tmp_path / "comparison.csv"
+        ct.write_comparison_csv(pairs, out)
+        with open(out, encoding="utf-8") as fh:
+            row = next(csv.DictReader(fh))
+        assert float(row["club_path_delta"]) == pytest.approx(-0.5)
+        assert float(row["attack_delta"]) == pytest.approx(1.0)
+        assert float(row["face_angle_delta"]) == pytest.approx(-0.5)
+        assert float(row["face_to_path_delta"]) == pytest.approx(0.0)
+        assert float(row["spin_axis_delta"]) == pytest.approx(1.5)
+
+    def test_the_summary_reports_delivery_and_face(self):
+        labels = {key for key, _label, _unit in ct._DELTA_LABELS}
+        assert {
+            "club_path_delta",
+            "attack_delta",
+            "face_angle_delta",
+            "face_to_path_delta",
+            "spin_axis_delta",
+        } <= labels

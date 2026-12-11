@@ -1,0 +1,179 @@
+.session-status {
+  display: flex;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.panel-header__actions:has(.free-play__next) .panel-action {
+  min-height: 44px;
+}
+
+.session-status > .ready-light {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-status:has(.ready-light) > .free-play {
+  flex: 0 0 43%;
+}
+
+.free-play {
+  display: flex;
+  flex-shrink: 0;
+  flex-grow: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+  /* no vertical padding: the 44 px button fits the ready light's band (60 px at
+     800×480), so the controls never make the band, and the tiles, change height */
+  padding: 0 0.75rem;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 0.75rem;
+}
+
+.free-play__status {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  /* tight rows: the state, a geometry note and the exposure study's line fit the
+     60 px band at 800×480 without making it taller */
+  gap: 0.1rem 0.5rem;
+  flex-wrap: wrap;
+  line-height: 1.15;
+}
+
+.session-status:has(.ready-light) > .free-play--native {
+  flex-basis: 65%;
+}
+
+.session-status:has(.free-play--native) .ready-light__cause {
+  display: none;
+}
+
+.native-sync {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  width: 100%;
+}
+
+.free-play__status .native-sync span {
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+}
+
+.native-sync button {
+  max-width: 7rem;
+  white-space: normal;
+}
+
+.free-play__status span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.free-play button {
+  flex-shrink: 0;
+  min-height: 2.75rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+/* Stop & package while recording is a live action, never a grey "disabled" look
+   (19 Oct): the accent fill the kiosk's other actions use */
+.free-play button.free-play__stop:enabled {
+  border: 2px solid var(--color-accent-block);
+  background: var(--color-accent-block);
+  color: var(--color-accent-fg);
+}
+
+/* the exposure study's line reads in full: it may take two short lines, never the
+   ready light's room (the band keeps its height) */
+/* while recording, the notes under the state are a size smaller and set close:
+   at 800×480 the status column is about 150 px wide and the band 60 px tall */
+.free-play:not(.free-play--finished) .free-play__status {
+  row-gap: 0;
+  line-height: 1.1;
+}
+
+.free-play:not(.free-play--finished) .free-play__status span {
+  font-size: 0.6875rem;
+  line-height: 1.05;
+}
+
+.free-play__status span.free-play__study {
+  flex-basis: 100%;
+  white-space: normal;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--color-text-muted);
+}
+
+/* the bundle's file name is one long word: wrap it rather than run under the button */
+.free-play__ready {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* acquisition stopped: the controls replace the ready light in its band, at its height */
+.session-status:has(.free-play--finished) > .ready-light {
+  display: none;
+}
+
+.session-status > .free-play--finished,
+.session-status:has(.ready-light) > .free-play--finished {
+  flex: 1 1 auto;
+  min-height: 96px;
+  padding-inline: 1.25rem;
+  gap: 1rem;
+}
+
+.free-play--finished .free-play__status {
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.free-play--finished strong {
+  font-size: 1.05rem;
+}
+
+.free-play--finished button {
+  min-width: 6rem;
+  font-size: 1.125rem;
+}
+
+/* Done is the one thing left to do: a solid accent fill, like the kiosk's other actions */
+.free-play--finished button:enabled {
+  border-color: var(--color-accent-block);
+  background: var(--color-accent-block);
+  color: var(--color-accent-fg);
+}
+
+@media (max-height: 520px) {
+  .session-status > .free-play--finished,
+  .session-status:has(.ready-light) > .free-play--finished {
+    min-height: 60px;
+  }
+
+  .free-play--finished strong {
+    font-size: 0.95rem;
+  }
+}
+.session-status:has(.native-sync button) > .ready-light {
+  display: none;
+}
+
+.native-sync .native-sync__fault {
+  color: var(--color-error);
+}
+.session-status:has(.native-sync button) > .free-play--native {
+  flex: 1 1 auto;
+}

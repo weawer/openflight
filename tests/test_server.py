@@ -1,26 +1,28 @@
 """Tests for server module."""
 
 import argparse
-import inspect
+import dataclasses
 import json
 import math
 import sys
 import threading
+import typing
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from iwr6843_fakes import FakeIWRRuntime
 
-from openflight import server as server_module
+from openflight import (
+    server as server_module,
+)
 from openflight.camera.replay import ReplayNotFoundError, ReplayPreparationError
 from openflight.clubs import ClubType
 from openflight.iwr6843 import Calibration
-from openflight.iwr6843.calibration import ARRAY_DEPTH_M
 from openflight.kld7.types import KLD7Angle
-from openflight.launch_monitor import Shot
+from openflight.launch_monitor import Shot, summarize_shots
 from openflight.power import PowerState
 from openflight.server import (
     MockLaunchMonitor,
@@ -33,6 +35,7 @@ from openflight.server import (
     swing_speed_to_shot_dict,
 )
 from openflight.shot_stream import HEARTBEAT_FRAME, SSE_MIMETYPE, ShotStreamBroker
+from openflight.speed_correction import evaluate_experimental_total_speed
 from openflight.swing_speed import SwingSpeedEvent
 
 
@@ -443,16 +446,10 @@ class TestShutdownCleanup:
         )
         monkeypatch.setattr(server_module, "shutdown_cleanup_started", False)
         monkeypatch.setattr(server_module, "stop_monitor", lambda: calls.append("ops243"))
-        monkeypatch.setattr(
-            server_module,
-            "iwr6843_setup_poller",
-            SimpleNamespace(stop=lambda: calls.append("setup-poll")),
-        )
 
         server_module._cleanup_hardware_for_shutdown()
 
-        assert calls == ["setup-poll", "iwr6843", "ops243"]
-        assert server_module.iwr6843_setup_poller is None
+        assert calls == ["iwr6843", "ops243"]
 
     def test_shutdown_step_logs_elapsed_time(self, caplog):
         """Hardware logs should identify which cleanup step is slow in the field."""
@@ -519,24 +516,19 @@ def test_power_status_is_forwarded_to_ui_and_session_log(monkeypatch):
 class TestIWR6843ShotIntegration:
     """TI angle processing must enrich, never suppress, an OPS shot."""
 
-    def _init_capturing_monitor_kwargs(self, monkeypatch, tmp_path, **init_kwargs):
-        """init_iwr6843 over a monitor double; returns the kwargs it was built with."""
+    def test_init_iwr6843_has_no_host_freeze_delay(self, monkeypatch, tmp_path):
+        """Production capture must always request the firmware-frozen boundary ring immediately."""
         captured = {}
-        calibration = Calibration.load("config/iwr6843_calibration_reference.json")
-        monkeypatch.setattr(
-            server_module,
-            "PHONE_ORIENTATION_CALIBRATION_PATH",
-            tmp_path / "missing-phone-orientation.json",
-        )
+        calibration = Calibration.identity()
+        camera = SimpleNamespace(notify_gate_event=lambda _event: True)
+        monkeypatch.setattr(server_module, "camera_capture_runtime", camera)
 
         class FakeCaptureMonitor:
             def __init__(self, **kwargs):
                 captured.update(kwargs)
                 self.port = "/dev/ttyUSB0"
 
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
+            def start(self, *, armed=True):
                 captured["armed"] = armed
                 return None
 
@@ -552,422 +544,73 @@ class TestIWR6843ShotIntegration:
             "openflight.iwr6843.monitor.tx_order_from_config",
             lambda _path: "normal",
         )
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
 
         assert server_module.init_iwr6843(
             port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
             output_dir=tmp_path,
             trigger_pin=17,
             tee_range_m=1.575,
             net_range_m=4.6,
             tx_order="auto",
             capture_timeout_s=12.0,
-            **init_kwargs,
+            tilt_deg=10.0,
+            radar_height_m=0.051,
         )
-        return captured
-
-    @staticmethod
-    def _enclosure_at(monkeypatch, pitch_deg):
-        """An inclinometer already running at startup, stable at ``pitch_deg`` (None: moving)."""
-        from openflight.inclinometer import OrientationSnapshot, SnapshotSelection
-
-        snapshot = (
-            None
-            if pitch_deg is None
-            else OrientationSnapshot(
-                timestamp=1.0,
-                x_g=0.0,
-                y_g=0.0,
-                z_g=1.0,
-                gravity_g=1.0,
-                raw_pitch_deg=pitch_deg,
-                calibrated_pitch_deg=pitch_deg,
-                pitch_std_deg=0.05,
-                sample_count=8,
-            )
-        )
-        selection = SnapshotSelection(
-            snapshot=snapshot, status="stable" if snapshot else "moving", age_s=0.1
-        )
-        monkeypatch.setattr(
-            server_module,
-            "inclinometer_service",
-            SimpleNamespace(
-                snapshot_for_impact=lambda _t: selection,
-                wait_for_stable=lambda timeout_s=2.0: selection,
-            ),
-        )
-
-    def test_the_board_starts_at_the_enclosures_tilt(self, monkeypatch, tmp_path):
-        """With an inclinometer the configured tilt is relative to the enclosure;
-        the board's fit (tee anchor, floor image) needs the enclosure's pitch on
-        top. Read once at startup, like every other board setting."""
-        self._enclosure_at(monkeypatch, 2.0)
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        configured = math.degrees(server_module.iwr6843_runtime.calibration.tilt_rad)
-        board = captured["board_calibration"]
-        assert board.pitch_deg == pytest.approx(configured + 2.0)
-        assert server_module.iwr6843_runtime_config["board_tilt_deg"] == pytest.approx(
-            configured + 2.0
-        )
-        assert server_module.iwr6843_runtime_config["board_tilt_enclosure_pitch_deg"] == 2.0
-        server_module.iwr6843_runtime = None
-
-    @pytest.mark.parametrize("pitch_deg", ["none", None])
-    def test_the_board_keeps_the_configured_tilt_without_a_stable_enclosure(
-        self, monkeypatch, tmp_path, pitch_deg
-    ):
-        """No inclinometer ("none"), or one that is not stable yet (None)."""
-        if pitch_deg == "none":
-            monkeypatch.setattr(server_module, "inclinometer_service", None)
-        else:
-            self._enclosure_at(monkeypatch, pitch_deg)
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        configured = math.degrees(server_module.iwr6843_runtime.calibration.tilt_rad)
-        assert captured["board_calibration"].pitch_deg == pytest.approx(configured)
-        assert server_module.iwr6843_runtime_config["board_tilt_enclosure_pitch_deg"] is None
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_has_no_host_freeze_delay(self, monkeypatch, tmp_path):
-        """Production capture must always request the firmware-frozen boundary ring immediately."""
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
 
         assert "freeze_delay_s" not in captured
-        # The monitor places the impact and ball windows on the tee, from the
-        # antenna: the tape reading is from the enclosure face, the array 27 mm behind it.
-        assert captured["tee_range_m"] == pytest.approx(1.602)
+        assert captured["gate_event_observers"] == [camera.notify_gate_event]
         assert captured["armed"] is False
         assert server_module.iwr6843_runtime.tdm_sign_policy == "positive"
         assert server_module.iwr6843_runtime_config["tdm_sign_policy"] == "positive"
+        snapshot = server_module.iwr6843_runtime.replay_config_snapshot()
+        assert snapshot["calibration"]["source_sha256"]
+        assert snapshot["radar_config"]["source_text"].encode() == config_path.read_bytes()
         server_module.iwr6843_runtime = None
 
-    def test_init_iwr6843_adds_the_array_depth_to_a_tee_measured_from_the_face(
-        self, monkeypatch, tmp_path
-    ):
-        """The tape reads from the enclosure face; every consumer (the calibration the
-        shot geometry and club gate use, the monitor's windows) wants range from the
-        array. The session log keeps the tape reading, so logs from before this
-        change (2026-08-24: 1.524 m, ball at bins 39-41) mean the same thing."""
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        assert captured["tee_range_m"] == pytest.approx(1.575 + ARRAY_DEPTH_M)
-        assert server_module.iwr6843_runtime.calibration.tee_range_m == pytest.approx(1.602)
-        config = server_module.iwr6843_runtime_config
-        assert config["tee_slant_range_m"] == 1.575
-        assert config["array_depth_m"] == ARRAY_DEPTH_M
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_adds_the_array_depth_to_a_net_measured_from_the_front(
-        self, monkeypatch, tmp_path
-    ):
-        """The net is measured from the enclosure front too; the ball-track clamp
-        (net - 0.25 m) is in range from the array. The log keeps the tape reading."""
-        self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        assert server_module.iwr6843_runtime.net_range_m == pytest.approx(4.6 + ARRAY_DEPTH_M)
-        assert server_module.iwr6843_runtime_config["net_range_m"] == 4.6
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_takes_another_fronts_array_depth(self, monkeypatch, tmp_path):
-        """The enclosure repo's v1 radar front holds the array about 16 mm behind the
-        face, not 30: the tee and the net move with it, and the log says which."""
-        captured = self._init_capturing_monitor_kwargs(
-            monkeypatch, tmp_path, array_depth_m=0.016, array_depth_source="calibration"
-        )
-
-        assert captured["tee_range_m"] == pytest.approx(1.575 + 0.016)
-        assert server_module.iwr6843_runtime.calibration.tee_range_m == pytest.approx(1.591)
-        assert server_module.iwr6843_runtime.net_range_m == pytest.approx(4.6 + 0.016)
-        config = server_module.iwr6843_runtime_config
-        assert config["tee_slant_range_m"] == 1.575
-        assert (config["array_depth_m"], config["array_depth_source"]) == (0.016, "calibration")
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_defaults_to_the_30_mm_depth(self, monkeypatch, tmp_path):
-        self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        config = server_module.iwr6843_runtime_config
-        assert (config["array_depth_m"], config["array_depth_source"]) == (
-            ARRAY_DEPTH_M,
-            "default",
-        )
-        server_module.iwr6843_runtime = None
-
-    def test_a_missing_net_stays_missing(self, monkeypatch, tmp_path):
-        """No net (None) is not a net at the array depth."""
-        calibration = Calibration.load("config/iwr6843_calibration_reference.json")
+    def test_session_start_says_whether_raw_dumps_are_saved(self, monkeypatch, tmp_path):
+        captured = {}
 
         class FakeCaptureMonitor:
             def __init__(self, **kwargs):
+                captured.update(kwargs)
                 self.port = "/dev/ttyUSB0"
 
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
-
-            def stop(self):
+            def start(self, *, armed=True):
                 return None
 
-        monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
+        monkeypatch.setattr(Calibration, "load", lambda _path: Calibration.identity())
         monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
         monkeypatch.setattr("openflight.iwr6843.monitor.tx_order_from_config", lambda _p: "normal")
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", {"enabled": False})
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
 
         assert server_module.init_iwr6843(
             port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
             output_dir=tmp_path,
             trigger_pin=17,
-            tee_range_m=1.575,
-            net_range_m=None,
-            tx_order="auto",
-            capture_timeout_s=12.0,
-        )
-        assert server_module.iwr6843_runtime.net_range_m is None
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_puts_the_tee_band_on_by_default(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        assert captured["tee_band_bins"] == 6.0
-        assert server_module.iwr6843_runtime_config["tee_band_bins"] == 6.0
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_leaves_the_ball_snr_to_the_firmware_by_default(
-        self, monkeypatch, tmp_path
-    ):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        assert captured["ball_snr"] is None
-        assert server_module.iwr6843_runtime_config["ball_snr"] is None
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_passes_the_ball_snr_to_the_monitor(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path, ball_snr=4.5)
-
-        assert captured["ball_snr"] == 4.5
-        assert server_module.iwr6843_runtime_config["ball_snr"] == 4.5
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_leaves_the_no_ball_veto_off_by_default(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-
-        assert captured["veto_no_ball"] is False
-        assert server_module.iwr6843_runtime_config["veto_no_ball"] is False
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_passes_the_no_ball_veto_to_the_monitor(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path, veto_no_ball=True)
-
-        assert captured["veto_no_ball"] is True
-        assert server_module.iwr6843_runtime_config["veto_no_ball"] is True
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_passes_the_tee_band_to_the_monitor(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path, tee_band_bins=6.0)
-
-        assert captured["tee_band_bins"] == 6.0
-        assert server_module.iwr6843_runtime_config["tee_band_bins"] == 6.0
-        server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_sends_the_calibration_the_host_uses(self, monkeypatch, tmp_path):
-        captured = self._init_capturing_monitor_kwargs(monkeypatch, tmp_path, tilt_deg=12.0)
-        board = captured["board_calibration"]
-        assert board.pitch_deg == pytest.approx(12.0), "--iwr6843-tilt-deg reaches the board"
-        assert server_module.iwr6843_runtime.calibration.tilt_rad == pytest.approx(
-            math.radians(12.0)
-        )
-        server_module.iwr6843_runtime = None
-
-    def test_session_config_records_the_board_calibration(self, monkeypatch, tmp_path):
-        self._init_capturing_monitor_kwargs(monkeypatch, tmp_path)
-        recorded = server_module.iwr6843_runtime_config["board_calibration"]
-        assert set(recorded) >= {"pitch_deg", "elem_phase_rad", "elem_gain"}
-        server_module.iwr6843_runtime = None
-
-    def _init_with_ball_detector(self, monkeypatch, tmp_path, mode, emitted, restart_hooks=None):
-        submitted = []
-        calibration = Calibration.identity()
-        hooks = [] if restart_hooks is None else restart_hooks
-
-        class FakeCaptureMonitor:
-            def __init__(self, **kwargs):
-                del kwargs
-                self.port = "/dev/ttyUSB0"
-                self.self_trigger = None
-                self.onboard_tracking = False
-
-            def start(self, *, armed=True, onboard_track_config=None):
-                del armed, onboard_track_config
-
-            def submit(self, name, job):
-                submitted.append((name, job))
-                return True
-
-            def add_restart_hook(self, hook):
-                hooks.append(hook)
-
-            def stop(self):
-                return None
-
-        monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
-        monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
-        monkeypatch.setattr(
-            "openflight.iwr6843.monitor.tx_order_from_config", lambda _path: "normal"
-        )
-        monkeypatch.setattr(
-            server_module.socketio, "emit", lambda event, payload: emitted.append((event, payload))
-        )
-        monkeypatch.setattr(server_module, "iwr6843_setup_poller", None)
-        assert server_module.init_iwr6843(
-            port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
-            output_dir=tmp_path,
-            trigger_pin=17,
-            tee_range_m=1.575,
+            tee_range_m=None,
             net_range_m=4.6,
             tx_order="auto",
             capture_timeout_s=12.0,
-            ball_detector=mode,
-            setup_poll_s=0.5,
+            tilt_deg=10.0,
+            radar_height_m=0.051,
+            save_dumps=True,
         )
-        return submitted
 
-    def test_init_iwr6843_ball_detector_off_starts_no_poll(self, monkeypatch, tmp_path):
-        emitted = []
-        submitted = self._init_with_ball_detector(monkeypatch, tmp_path, "off", emitted)
-        try:
-            assert submitted == []
-            assert server_module.iwr6843_setup_poller is None
-            assert server_module.iwr6843_runtime_config["ball_detector"] == "off"
-            assert server_module._iwr6843_setup_status()["enabled"] is False
-        finally:
-            server_module.iwr6843_runtime = None
-
-    @pytest.mark.parametrize("mode, follow", [("on", False), ("follow", True)])
-    def test_init_iwr6843_ball_detector_enables_it_through_the_job_queue(
-        self, monkeypatch, tmp_path, mode, follow
-    ):
-        emitted = []
-        submitted = self._init_with_ball_detector(monkeypatch, tmp_path, mode, emitted)
-        try:
-            assert [name for name, _ in submitted] == ["ball-cfg"]
-            poller = server_module.iwr6843_setup_poller
-            assert poller is not None and not poller.running, "poll waits for ball cfg"
-            assert poller.interval_s == 0.5
-            configured = []
-            radar = SimpleNamespace(
-                configure_ball=lambda enable, fol: configured.append((enable, fol))
-            )
-            submitted[0][1](radar)
-            assert configured == [(True, follow)]
-            assert poller.running
-            assert server_module.iwr6843_runtime_config["ball_detector"] == mode
-            # A connecting client gets "no lock yet" until the first poll lands.
-            status = server_module._iwr6843_setup_status()
-            assert status["enabled"] is True and status["state"] == "off"
-            # The poll publishes over the socket as iwr_setup.
-            poller.poll(
-                SimpleNamespace(
-                    ball_status=lambda: (
-                        "ball state=locked follow=0 bin=34 ratio=8 confidence=0.9 delta=1 "
-                        "background=1 age=1 locks=1 releases=0 reason=none window=20+53\nDone\n"
-                    )
-                )
-            )
-            assert emitted[-1][0] == "iwr_setup" and emitted[-1][1]["label"] == "ideal"
-            assert server_module._iwr6843_setup_status() is poller.latest
-        finally:
-            server_module._stop_iwr6843_setup_poller()
-            server_module.iwr6843_runtime = None
-
-    def test_a_radar_restart_turns_the_ball_detector_back_on(self, monkeypatch, tmp_path):
-        """A capture that left the board stopped restarts it (sensorStart
-        drops ball cfg): the restart hook sends it again and the poll keeps
-        running."""
-        emitted = []
-        hooks = []
-        submitted = self._init_with_ball_detector(
-            monkeypatch, tmp_path, "follow", emitted, restart_hooks=hooks
-        )
-        try:
-            configured = []
-            radar = SimpleNamespace(
-                configure_ball=lambda enable, fol: configured.append((enable, fol))
-            )
-            submitted[0][1](radar)
-            assert len(hooks) == 1
-            hooks[0](radar)
-            assert configured == [(True, True), (True, True)]
-            assert server_module.iwr6843_setup_poller.running
-        finally:
-            server_module._stop_iwr6843_setup_poller()
-            server_module.iwr6843_runtime = None
-
-    def test_the_ball_detector_off_registers_no_restart_hook(self, monkeypatch, tmp_path):
-        hooks = []
-        self._init_with_ball_detector(monkeypatch, tmp_path, "off", [], restart_hooks=hooks)
-        try:
-            assert hooks == []
-        finally:
-            server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_ball_detector_refused_by_firmware_reports_it_off(
-        self, monkeypatch, tmp_path
-    ):
-        emitted = []
-        submitted = self._init_with_ball_detector(monkeypatch, tmp_path, "on", emitted)
-        try:
-
-            def refuse(enable, follow):
-                del enable, follow
-                raise RuntimeError("ball cfg: not recognized")
-
-            submitted[0][1](SimpleNamespace(configure_ball=refuse))
-            assert not server_module.iwr6843_setup_poller.running
-            assert emitted[-1][0] == "iwr_setup"
-            assert (
-                emitted[-1][1]["enabled"] is False and "not recognized" in emitted[-1][1]["error"]
-            )
-        finally:
-            server_module._stop_iwr6843_setup_poller()
-            server_module.iwr6843_runtime = None
-
-    def test_init_iwr6843_rejects_an_unknown_ball_detector_mode(self, tmp_path):
-        with pytest.raises(ValueError, match="ball-detector"):
-            server_module.init_iwr6843(
-                port=None,
-                config_path="snapshot.cfg",
-                calibration_path="cal.json",
-                output_dir=tmp_path,
-                trigger_pin=17,
-                tee_range_m=1.575,
-                net_range_m=4.6,
-                tx_order="auto",
-                capture_timeout_s=12.0,
-                ball_detector="sometimes",
-            )
-
-    def test_get_iwr_setup_replies_with_the_latest_status(self, monkeypatch):
-        emitted = []
-        monkeypatch.setattr(
-            server_module.socketio, "emit", lambda event, payload: emitted.append((event, payload))
-        )
-        monkeypatch.setattr(server_module, "iwr6843_setup_poller", None)
-        server_module.handle_get_iwr_setup()
-        assert emitted == [("iwr_setup", emitted[0][1])]
-        assert emitted[0][1]["enabled"] is False and emitted[0][1]["state"] == "off"
-
-        latest = {"enabled": True, "state": "locked", "label": "far"}
-        monkeypatch.setattr(
-            server_module, "iwr6843_setup_poller", SimpleNamespace(latest=latest, running=True)
-        )
-        server_module.handle_get_iwr_setup()
-        assert emitted[-1] == ("iwr_setup", latest)
+        assert captured["save_dumps"] is True
+        assert server_module._session_start_config()["iwr6843"]["raw_dump_saved"] is True
+        server_module.iwr6843_runtime = None
 
     def test_init_iwr6843_wires_horizontal_calibration_into_runtime(self, monkeypatch, tmp_path):
         """Horizontal calibration must reach IWR6843Runtime, not just be parsed.
@@ -986,9 +629,7 @@ class TestIWR6843ShotIntegration:
             def __init__(self, **kwargs):
                 self.port = "/dev/ttyUSB0"
 
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
+            def start(self, *, armed=True):
                 return None
 
             def stop(self):
@@ -1003,17 +644,23 @@ class TestIWR6843ShotIntegration:
             "openflight.iwr6843.monitor.tx_order_from_config",
             lambda _path: "normal",
         )
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
 
         assert server_module.init_iwr6843(
             port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
             output_dir=tmp_path,
             trigger_pin=17,
             tee_range_m=1.575,
             net_range_m=4.6,
             tx_order="auto",
             capture_timeout_s=12.0,
+            tilt_deg=10.0,
+            radar_height_m=0.051,
             azimuth_offset_deg=1.5,
             horizontal_phase_reference_rad=-0.5,
         )
@@ -1024,816 +671,493 @@ class TestIWR6843ShotIntegration:
         assert server_module.iwr6843_runtime_config["horizontal_phase_reference_rad"] == -0.5
         server_module.iwr6843_runtime = None
 
-    @pytest.mark.parametrize("debug", [False, True])
-    def test_init_iwr6843_reads_back_only_in_debug(self, monkeypatch, tmp_path, debug):
-        """Not --debug the board's result is the shot's IWR data: no readback, nothing saved."""
-        seen = {}
+    def test_init_iwr6843_takes_the_tee_lateral_offset_from_the_rig(self, monkeypatch, tmp_path):
+        """The LCMF inversion's lateral offset is the rig's."""
+        calibration = Calibration.identity()
 
         class FakeCaptureMonitor:
             def __init__(self, **kwargs):
-                seen.update(kwargs)
                 self.port = "/dev/ttyUSB0"
 
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
+            def start(self, *, armed=True):
+                return None
 
             def stop(self):
                 return None
 
-        monkeypatch.setattr(Calibration, "load", lambda _path: Calibration.identity())
+        monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
         monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
-        monkeypatch.setattr("openflight.iwr6843.monitor.tx_order_from_config", lambda _p: "normal")
+        monkeypatch.setattr(
+            "openflight.iwr6843.monitor.tx_order_from_config", lambda _path: "normal"
+        )
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
 
         assert server_module.init_iwr6843(
             port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
             output_dir=tmp_path,
             trigger_pin=17,
-            tee_range_m=1.575,
+            tee_range_m=1.3,
             net_range_m=4.6,
             tx_order="auto",
             capture_timeout_s=12.0,
-            debug=debug,
+            tilt_deg=10.0,
+            radar_height_m=0.051,
+            lateral_tee_offset_m=0.0,
         )
 
-        assert seen["readback"] is debug
-        assert seen["save_dumps"] is debug
-        assert server_module.iwr6843_runtime_config["readback"] is debug
-        assert server_module.iwr6843_runtime_config["raw_dump_saved"] is debug
+        assert server_module.iwr6843_runtime.calibration.lateral_tee_offset_m == 0.0
+        assert server_module.iwr6843_runtime_config["lateral_tee_offset_m"] == 0.0
+        effective = server_module.iwr6843_runtime.calibration_provenance["effective"]
+        assert effective["lateral_tee_offset_m"] == 0.0
         server_module.iwr6843_runtime = None
 
-    @pytest.mark.parametrize("debug", [False, True])
-    def test_init_iwr6843_debug_reads_back_the_full_capture(self, monkeypatch, tmp_path, debug):
-        """A debug dump carries every sample and TX channel, not host-planned cells.
+    def test_accepted_lcmf_angle_is_applied_to_existing_shot_contract(self, monkeypatch):
+        from openflight.gate_timing import GateEvent
 
-        The firmware tracker is configured either way: its trackCfg limits feed
-        the onboard result the shot publishes, so debug must not change them.
-        """
-        seen = {}
-
-        class FakeCaptureMonitor:
-            def __init__(self, **kwargs):
-                seen.update(kwargs)
-                self.port = "/dev/ttyUSB0"
-                self.slice_planner = "unset"
-
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
-                self.onboard_track_config = onboard_track_config
-
-            def stop(self):
-                return None
-
-        monkeypatch.setattr(Calibration, "load", lambda _path: Calibration.identity())
-        monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
-        monkeypatch.setattr("openflight.iwr6843.monitor.tx_order_from_config", lambda _p: "normal")
-
-        assert server_module.init_iwr6843(
-            port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
-            output_dir=tmp_path,
-            trigger_pin=17,
-            tee_range_m=1.575,
-            net_range_m=4.6,
-            tx_order="auto",
-            capture_timeout_s=12.0,
-            debug=debug,
-        )
-
-        monitor = server_module.iwr6843_runtime.capture_monitor
-        assert server_module.iwr6843_runtime_config["full_capture"] is debug
-        assert seen["full_capture"] is debug
-        assert (monitor.slice_planner is None) is debug
-        assert monitor.onboard_track_config.startswith("trackCfg ")
-        server_module.iwr6843_runtime = None
-
-    def test_onboard_metrics_flag_is_gone(self):
-        """The board's metrics always apply now; the opt-in flag would mislead."""
-        assert "--iwr6843-onboard-metrics" not in inspect.getsource(server_module.main)
-        assert not hasattr(server_module, "iwr6843_onboard_metrics")
-
-    @staticmethod
-    def _onboard_packet(
-        verdict="valid",
-        vertical=14.5,
-        horizontal=-1.2,
-        path=2.5,
-        attack=-3.0,
-        confidence=0.8,
-        flags=None,
-    ):
-        """``flags`` maps a metric name to Measurement overrides (implausible, fallback)."""
-        from openflight.iwr6843 import firmware_host as fw
-        from openflight.iwr6843.shot_result import Measurement, ShotResultPacket
-
-        values = {
-            "ball_speed": 60.0,
-            "vertical_launch": vertical,
-            "horizontal_launch": horizontal,
-            "club_speed": 40.0,
-            "club_path": path,
-            "angle_of_attack": attack,
-            "spin_rate": None,
-            "spin_axis": None,
-            "impact_range": 1.6,
-        }
-        flags = flags or {}
-        metrics = {
-            name: Measurement(
-                name=name,
-                value=values[name],
-                confidence=confidence if values[name] is not None else 0.0,
-                measured=values[name] is not None and name != "impact_range",
-                radial_only=False,
-                implausible=flags.get(name, {}).get("implausible", False),
-                fallback=flags.get(name, {}).get("fallback", False),
-            )
-            for name in fw.RESULT_METRIC_NAMES
-        }
-        return ShotResultPacket(
-            version=1,
-            shot_id=4,
-            metrics=metrics,
-            quality=frozenset({"ball_locked", "impact_geometric"}),
-            impact_timestamp_us=23000,
-            verdict=verdict,
-            impact_source="geometry",
-            club_points=7,
-            ball_points=9,
-            smash=1.5,
-        )
-
-    def _onboard_shot(  # pylint: disable=too-many-arguments
-        self,
-        monkeypatch,
-        onboard,
-        *,
-        measurement=None,
-        club_path=None,
-        capture=None,
-        azimuth_offset_deg=0.0,
-        inclinometer=None,
-        emitted=None,
-        club_speed_mph=80.0,
-        session_log=None,
-    ):
-        """Run one shot through _process_iwr6843_angle with the board's ``onboard`` result.
-
-        By default the capture is onboard-only (not --debug: no readback, no
-        host measurement); pass ``measurement``/``club_path`` and a read-back
-        ``capture`` for a debug run.
-        """
-        if capture is None:
-            capture = SimpleNamespace(
-                trigger_timestamp=100.01,
-                path=None,
-                raw=None,
-                dump_duration_s=0.05,
-                error=None,
-                valid=False,
-                onboard_only=True,
-                sequence=1,
-                onboard_result=onboard,
-            )
-        runtime = FakeIWRRuntime(
-            process_shot=lambda **kwargs: SimpleNamespace(
-                capture=capture,
-                measurement=measurement,
-                club_path=club_path,
-                onboard=onboard,
-            )
-        )
-        runtime.azimuth_offset_deg = azimuth_offset_deg
-        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: session_log)
-        if emitted is not None:
-            monkeypatch.setattr(
-                server_module.socketio,
-                "emit",
-                lambda event, payload: emitted.append((event, payload)),
-            )
-        shot = Shot(
-            ball_speed_mph=100.0,
-            club_speed_mph=club_speed_mph,
-            timestamp=datetime.now(),
-            impact_timestamp=100.0,
-            club=ClubType.IRON_9,
-            inclinometer=inclinometer,
-        )
-        server_module._process_iwr6843_angle(shot)
-        return shot
-
-    @staticmethod
-    def _read_back_capture(**overrides):
-        values = {
-            "trigger_timestamp": 100.01,
-            "path": Path("/tmp/test.l3dump"),
-            "raw": b"raw",
-            "dump_duration_s": 4.5,
-            "error": None,
-            "valid": True,
-            "onboard_only": False,
-            "sequence": 1,
-        }
-        values.update(overrides)
-        return SimpleNamespace(**values)
-
-    @staticmethod
-    def _host_measurement():
-        return SimpleNamespace(
+        emitted = []
+        measurement = SimpleNamespace(
             accepted=True,
             angle_deg=17.42,
-            horizontal_deg=2.25,
-            horizontal_confidence=0.63,
-            horizontal_status="hlcmf_v0_accepted",
             n_snapshots=20,
             n_frames=6,
             component_std_deg=1.1,
             to_dict=lambda: {"estimator": "lcmf_v1", "launch_angle_deg": 17.42},
         )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=Path("/tmp/test.l3dump"),
+            raw=b"raw",
+            dump_duration_s=7.5,
+            error=None,
+            valid=True,
+            sequence=1,
+            gate_event=GateEvent.observe(None, 100.01),
+        )
+        frozen_inputs = {}
 
-    @staticmethod
-    def _host_club_path():
-        return SimpleNamespace(
-            accepted=True,
-            status="accepted",
-            path_deg=0.0,
-            confidence=0.82,
-            n_frames=5,
-            candidate_path_deg=0.0,
-            candidate_path_status="candidate_available",
-            candidate_attack_angle_deg=-4.1,
-            attack_angle_status="candidate_available",
-            to_dict=lambda: {"status": "accepted", "path_deg": 0.0},
+        def replay_config_snapshot(**inputs):
+            frozen_inputs.update(inputs)
+            return {
+                "schema_version": 1,
+                "net_range_m": 3.0,
+                "sha256": "runtime-hash",
+            }
+
+        runtime = SimpleNamespace(
+            replay_config_snapshot=replay_config_snapshot,
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+            ),
+        )
+        logged = []
+        session = SimpleNamespace(
+            stats={"shots_detected": 2},
+            log_iwr6843_capture=lambda **kwargs: logged.append(kwargs),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: session)
+        monkeypatch.setattr(
+            server_module.socketio,
+            "emit",
+            lambda event, payload: emitted.append((event, payload)),
         )
 
-    def test_onboard_launch_angles_and_club_delivery_go_on_the_shot(self, monkeypatch):
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+        elapsed = server_module._process_iwr6843_angle(shot)
 
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert elapsed is not None
+        assert shot.launch_angle_vertical == pytest.approx(17.42)
         assert shot.launch_angle_vertical_source == "radar"
-        assert shot.launch_angle_vertical_confidence == pytest.approx(0.8)
-        assert shot.launch_angle_confidence == pytest.approx(0.8)
         assert shot.angle_source == "radar"
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-        assert shot.launch_angle_horizontal_source == "radar"
-        assert shot.launch_angle_horizontal_confidence == pytest.approx(0.8)
-        assert shot.iwr6843_horizontal_deg == pytest.approx(-1.2)
-        assert shot.iwr6843_horizontal_confidence == pytest.approx(0.8)
-        assert shot.experimental_club_path_deg == pytest.approx(2.5)
-        assert shot.experimental_club_path_status == "onboard"
-        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
-        assert shot.experimental_attack_angle_status == "onboard"
-        assert shot.club_path_deg is None, "club delivery stays experimental"
-        assert shot.ball_speed_mph == 100.0, "OPS ball speed is never overridden"
-        assert shot.iwr6843_onboard["verdict"] == "valid"
-        assert shot.to_dict()["iwr6843_onboard"]["shot_id"] == 4
-
-    def test_onboard_only_capture_reports_the_board_angle_not_a_capture_error(self, monkeypatch):
-        emitted = []
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), emitted=emitted)
-
+        assert shot.launch_angle_horizontal is None
+        assert logged[0]["shot_number"] == 3
+        assert logged[0]["ball_speed_mph"] == 100.0
+        assert logged[0]["measurement"]["estimator"] == "lcmf_v1"
+        assert logged[0]["gate_event"] == capture.gate_event.to_dict()
+        assert logged[0]["runtime_config"]["net_range_m"] == 3.0
+        assert logged[0]["runtime_config_sha256"] == "runtime-hash"
+        assert frozen_inputs == {
+            "ball_speed_mph": 100.0,
+            "club": "9-iron",
+            "club_speed_mph": 80.0,
+            "effective_tilt_deg": None,
+        }
         assert emitted == [
             (
                 "trigger_diagnostic_update",
                 {
                     "timestamp": shot.timestamp.isoformat(),
-                    "iwr6843": {"state": "accepted", "reason": "accepted", "angle_deg": 14.5},
+                    "iwr6843": {
+                        "state": "accepted",
+                        "reason": "accepted",
+                        "angle_deg": 17.42,
+                    },
                 },
             )
         ]
 
-    def test_host_lcmf_never_reaches_the_shot_in_debug(self, monkeypatch):
-        """Debug reads back and runs the host pipeline, but publishes what production does."""
-        shot = self._onboard_shot(
-            monkeypatch,
-            self._onboard_packet(),
-            measurement=self._host_measurement(),
-            club_path=self._host_club_path(),
-            capture=self._read_back_capture(),
-        )
-
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-        assert shot.iwr6843_horizontal_deg == pytest.approx(-1.2)
-        assert shot.experimental_club_path_deg == pytest.approx(2.5)
-        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
-
-    def test_host_lcmf_is_not_a_fallback_when_the_board_has_nothing_usable(self, monkeypatch):
-        shot = self._onboard_shot(
-            monkeypatch,
-            self._onboard_packet(vertical=None, horizontal=None, path=None, attack=None),
-            measurement=self._host_measurement(),
-            club_path=self._host_club_path(),
-            capture=self._read_back_capture(),
-        )
-
-        assert shot.launch_angle_vertical is None
-        assert shot.launch_angle_vertical_source is None
-        assert shot.launch_angle_horizontal is None
-        assert shot.iwr6843_horizontal_deg is None
-        assert shot.experimental_club_path_deg is None
-        assert shot.experimental_attack_angle_deg is None
-
-    def test_a_failed_debug_readback_still_publishes_the_board_angles(self, monkeypatch):
-        shot = self._onboard_shot(
-            monkeypatch,
-            self._onboard_packet(),
-            capture=self._read_back_capture(raw=None, valid=False, error="short IWR6843 dump"),
-        )
-
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-
-    @pytest.mark.parametrize(
-        "packet_kwargs",
-        [
-            {"horizontal": None},
-            {"flags": {"horizontal_launch": {"implausible": True}}},
-            {"flags": {"horizontal_launch": {"fallback": True}}},
-        ],
-        ids=["missing", "implausible", "fallback"],
-    )
-    def test_unusable_onboard_horizontal_leaves_it_empty(self, monkeypatch, packet_kwargs):
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(**packet_kwargs))
-
-        assert shot.launch_angle_horizontal is None
-        assert shot.launch_angle_horizontal_source is None
-        assert shot.launch_angle_horizontal_confidence is None
-        assert shot.iwr6843_horizontal_deg is None
-        assert shot.launch_angle_vertical == pytest.approx(14.5), "vertical is judged on its own"
-
-    @pytest.mark.parametrize(
-        "packet_kwargs, reason",
-        [
-            ({"vertical": None}, "vertical_launch missing"),
-            ({"flags": {"vertical_launch": {"implausible": True}}}, "vertical_launch implausible"),
-            ({"flags": {"vertical_launch": {"fallback": True}}}, "vertical_launch fallback"),
-        ],
-        ids=["missing", "implausible", "fallback"],
-    )
-    def test_unusable_onboard_vertical_is_withheld_and_reported(
-        self, monkeypatch, packet_kwargs, reason
-    ):
-        emitted = []
-        shot = self._onboard_shot(
-            monkeypatch, self._onboard_packet(**packet_kwargs), emitted=emitted
-        )
-
-        assert shot.launch_angle_vertical is None
-        assert shot.launch_angle_vertical_source is None
-        assert shot.angle_source is None
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-        assert emitted[-1][1]["iwr6843"] == {"state": "rejected", "reason": reason}
-
-    def test_invalid_onboard_verdict_applies_nothing(self, monkeypatch):
-        emitted = []
-        shot = self._onboard_shot(
-            monkeypatch, self._onboard_packet(verdict="invalid"), emitted=emitted
-        )
-
-        assert shot.launch_angle_vertical is None
-        assert shot.launch_angle_horizontal is None
-        assert shot.experimental_club_path_deg is None
-        assert shot.experimental_attack_angle_deg is None
-        assert shot.iwr6843_onboard["verdict"] == "invalid"
-        assert emitted[-1][1]["iwr6843"] == {
-            "state": "rejected",
-            "reason": "onboard verdict invalid",
-        }
-
-    def test_partial_verdict_applies_only_its_usable_metrics(self, monkeypatch):
-        shot = self._onboard_shot(
-            monkeypatch, self._onboard_packet(verdict="partial", vertical=None, path=None)
-        )
-
-        assert shot.launch_angle_vertical is None
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-        assert shot.experimental_club_path_deg is None
-        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
-
-    def test_club_metrics_ride_through_a_ball_fallback(self, monkeypatch):
-        """fallback is about the ball's lock, so it withholds launch angles only."""
-        flags = {name: {"fallback": True} for name in ("club_path", "angle_of_attack")}
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(flags=flags))
-
-        assert shot.experimental_club_path_deg == pytest.approx(2.5)
-        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
-
-    def test_missing_onboard_result_reports_an_error_and_keeps_the_ops_shot(self, monkeypatch):
-        emitted = []
-        shot = self._onboard_shot(monkeypatch, None, emitted=emitted)
-
-        assert shot.iwr6843_onboard is None
-        assert shot.to_dict()["iwr6843_onboard"] is None
-        assert shot.launch_angle_vertical is None
-        assert shot.ball_speed_mph == 100.0
-        assert emitted[-1][1]["iwr6843"] == {"state": "error", "reason": "no onboard result"}
-
-    def test_missing_onboard_result_with_a_saved_readback_is_not_an_error(self, monkeypatch):
-        """--debug: the dump arrived, only the board's result packet did not."""
-        emitted = []
+    def test_a_partial_iwr_dump_is_logged_as_the_partial_capture(self, monkeypatch):
         capture = SimpleNamespace(
             trigger_timestamp=100.01,
             path=None,
-            raw=b"dump",
-            dump_duration_s=7.1,
-            error=None,
-            valid=True,
-            onboard_only=False,
-            sequence=7,
-            onboard_result=None,
-        )
-        shot = self._onboard_shot(monkeypatch, None, emitted=emitted, capture=capture)
-
-        assert shot.iwr6843_onboard is None
-        assert shot.ball_speed_mph == 100.0
-        assert emitted[-1][1]["iwr6843"] == {
-            "state": "no_onboard",
-            "reason": "no onboard result; --debug readback #7 saved",
-        }
-
-    def test_vetoed_capture_reports_its_veto(self, monkeypatch):
-        emitted = []
-        self._onboard_shot(
-            monkeypatch,
-            None,
-            capture=self._read_back_capture(
-                raw=None, valid=False, error="vetoed: no ball flight", path=None
-            ),
-            emitted=emitted,
-        )
-
-        assert emitted[-1][1]["iwr6843"] == {"state": "error", "reason": "vetoed: no ball flight"}
-
-    def test_azimuth_offset_turns_onboard_horizontal_and_path_onto_the_target_line(
-        self, monkeypatch
-    ):
-        """The board runs with azimuth offset 0 (BoardCalibration), so the host adds it."""
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), azimuth_offset_deg=1.5)
-
-        assert shot.launch_angle_horizontal == pytest.approx(0.3)
-        assert shot.iwr6843_horizontal_deg == pytest.approx(0.3)
-        assert shot.experimental_club_path_deg == pytest.approx(4.0)
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
-        assert shot.iwr6843_onboard["metrics"]["horizontal_launch"]["value"] == pytest.approx(-1.2)
-
-    def test_inclinometer_pitch_corrects_onboard_vertical_and_attack(self, monkeypatch):
-        """The board measured with the configured tilt; the shot's effective tilt adds on."""
-        inclinometer = {
-            "applied": True,
-            "configured_iwr_tilt_deg": 11.5,
-            "effective_iwr_tilt_deg": 16.0,
-        }
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
-
-        assert shot.launch_angle_vertical == pytest.approx(19.0)
-        assert shot.experimental_attack_angle_deg == pytest.approx(1.5)
-        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
-        assert shot.experimental_club_path_deg == pytest.approx(2.5)
-
-    def test_a_board_started_at_the_effective_tilt_is_not_corrected_again(self, monkeypatch):
-        """The board was given the enclosure's pitch at startup, so its angles already
-        include it: adding the pitch again would double it."""
-        inclinometer = {
-            "applied": True,
-            "configured_iwr_tilt_deg": 11.5,
-            "effective_iwr_tilt_deg": 16.0,
-            "board_iwr_tilt_deg": 16.0,
-        }
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
-
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
-        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
-
-    def test_the_correction_is_what_the_enclosure_moved_since_startup(self, monkeypatch):
-        inclinometer = {
-            "applied": True,
-            "configured_iwr_tilt_deg": 11.5,
-            "effective_iwr_tilt_deg": 16.0,
-            "board_iwr_tilt_deg": 14.0,
-        }
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
-
-        assert shot.launch_angle_vertical == pytest.approx(16.5)
-        assert shot.experimental_attack_angle_deg == pytest.approx(-1.0)
-
-    def test_unapplied_inclinometer_leaves_onboard_vertical_alone(self, monkeypatch):
-        inclinometer = {
-            "applied": False,
-            "configured_iwr_tilt_deg": 11.5,
-            "effective_iwr_tilt_deg": None,
-        }
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
-
-        assert shot.launch_angle_vertical == pytest.approx(14.5)
-
-    def test_onboard_confidence_is_capped_like_every_radar_angle(self, monkeypatch):
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(confidence=1.0))
-
-        assert shot.launch_angle_vertical_confidence == pytest.approx(
-            server_module.ANGLE_CONFIDENCE_CEILING
-        )
-        assert shot.launch_angle_horizontal_confidence == pytest.approx(
-            server_module.ANGLE_CONFIDENCE_CEILING
-        )
-
-    def test_onboard_result_writes_an_ops_comparison_to_the_session_log(self, monkeypatch):
-        logged = []
-        session = SimpleNamespace(
-            stats={"shots_detected": 1},
-            log_iwr6843_capture=lambda **kwargs: None,
-            log_iwr_ops_comparison=logged.append,
-        )
-        monkeypatch.setattr(
-            server_module, "iwr6843_runtime_config", {"capture_format": "adaptive16"}
-        )
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
-        # _onboard_shot patched the logger to None; run once more with ours.
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: session)
-        server_module._process_iwr6843_angle(shot)
-
-        assert len(logged) == 1
-        record = logged[0]
-        assert record["ops_ball_speed_mph"] == 100.0 and record["capture_format"] == "adaptive16"
-        assert record["iwr_ball_speed_mph"] == pytest.approx(60.0 * 2.23694)
-        assert record["ball_delta_mph"] == pytest.approx(60.0 * 2.23694 - 100.0)
-        assert record["verdict"] == "valid" and record["iwr_club_confidence"] == pytest.approx(0.8)
-
-    @pytest.mark.parametrize("record", [{"valid": True, "cause": "crossing"}, None])
-    def test_the_dumps_fire_record_goes_to_the_session_log(self, monkeypatch, record):
-        logged = []
-        session = SimpleNamespace(
-            stats={"shots_detected": 1},
-            log_iwr6843_capture=lambda **kwargs: logged.append(kwargs),
-            log_iwr_ops_comparison=lambda record: None,
-        )
-        capture = self._read_back_capture(fire_record=record)
-        self._onboard_shot(
-            monkeypatch, self._onboard_packet(), capture=capture, session_log=session
-        )
-
-        assert logged[0]["fire_record"] == record
-
-    def test_onboard_only_capture_is_still_logged_to_the_session(self, monkeypatch):
-        logged = []
-        session = SimpleNamespace(
-            stats={"shots_detected": 1},
-            log_iwr6843_capture=lambda **kwargs: logged.append(kwargs),
-            log_iwr_ops_comparison=lambda record: None,
-        )
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: session)
-        server_module._process_iwr6843_angle(shot)
-
-        assert logged[0]["capture_bytes"] == 0
-        assert logged[0]["capture_path"] is None
-        assert logged[0]["capture_error"] is None
-        assert logged[0]["measurement"] is None
-
-    @staticmethod
-    def _comparison_session():
-        logged = []
-        session = SimpleNamespace(
-            stats={"shots_detected": 1},
-            log_iwr6843_capture=lambda **kwargs: None,
-            log_iwr_ops_comparison=logged.append,
-        )
-        return session, logged
-
-    def test_ops_check_is_saved_on_the_shot_exactly_as_logged(self, monkeypatch):
-        session, logged = self._comparison_session()
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), session_log=session)
-
-        assert shot.iwr6843_ops_check == logged[0]
-        assert shot.to_dict()["iwr6843_ops_check"] == logged[0]
-        check = shot.iwr6843_ops_check
-        assert check["ops_ball_speed_mph"] == 100.0
-        assert check["iwr_ball_speed_mph"] == pytest.approx(60.0 * 2.23694)
-        # 134.2 vs 100 mph at confidence 0.8: far outside 3.75%.
-        assert check["ball_agreement"] == "disagree"
-        assert check["ball_tolerance_pct"] == pytest.approx(3.0 / 0.8)
-        assert shot.ball_speed_mph == 100.0, "a disagreement never replaces the OPS"
-
-    def test_ops_check_is_saved_without_a_session_logger(self, monkeypatch):
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
-
-        assert shot.iwr6843_ops_check is not None
-        assert shot.iwr6843_ops_check["club_agreement"] in ("agree", "disagree")
-
-    def test_no_onboard_result_saves_no_ops_check(self, monkeypatch):
-        shot = self._onboard_shot(monkeypatch, None)
-
-        assert shot.iwr6843_ops_check is None
-        assert shot.to_dict()["iwr6843_ops_check"] is None
-
-    def test_missing_ops_club_speed_is_filled_from_the_board(self, monkeypatch):
-        session, logged = self._comparison_session()
-        shot = self._onboard_shot(
-            monkeypatch, self._onboard_packet(), club_speed_mph=None, session_log=session
-        )
-
-        assert shot.club_speed_mph == pytest.approx(40.0 * 2.23694)
-        assert shot.club_speed_source == "iwr6843"
-        assert shot.smash_factor == pytest.approx(100.0 / (40.0 * 2.23694))
-        assert shot.to_dict()["club_speed_source"] == "iwr6843"
-        # Built before the fill: the board's club speed is not checked against itself.
-        assert logged[0]["ops_club_speed_mph"] is None
-        assert logged[0]["club_agreement"] == "unchecked"
-        assert shot.iwr6843_ops_check["club_agreement"] == "unchecked"
-
-    def test_ops_club_speed_is_never_overwritten(self, monkeypatch):
-        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
-
-        assert shot.club_speed_mph == 80.0
-        assert shot.club_speed_source == "ops"
-
-    @pytest.mark.parametrize(
-        "packet_kwargs",
-        [
-            {"verdict": "invalid"},
-            {"flags": {"club_speed": {"implausible": True}}},
-        ],
-        ids=["invalid", "implausible"],
-    )
-    def test_unusable_board_club_speed_fills_nothing(self, monkeypatch, packet_kwargs):
-        shot = self._onboard_shot(
-            monkeypatch, self._onboard_packet(**packet_kwargs), club_speed_mph=None
-        )
-
-        assert shot.club_speed_mph is None
-        assert shot.club_speed_source is None
-
-    def test_missing_board_club_speed_fills_nothing(self, monkeypatch):
-        from openflight.iwr6843.shot_result import Measurement
-
-        packet = self._onboard_packet()
-        packet.metrics["club_speed"] = Measurement(
-            name="club_speed",
-            value=None,
-            confidence=0.0,
-            measured=False,
-            radial_only=False,
-            implausible=False,
-            fallback=False,
-        )
-        shot = self._onboard_shot(monkeypatch, packet, club_speed_mph=None)
-
-        assert shot.club_speed_mph is None
-        assert shot.club_speed_source is None
-
-    @staticmethod
-    def _comparison_rows(text):
-        """Comparison block rows keyed by their label column."""
-        lines = text.splitlines()
-        return lines[0], {line[2:15].strip(): line for line in lines[1:]}
-
-    def _comparison_shot(self, **overrides):
-        values = {
-            "ball_speed_mph": 100.0,
-            "club_speed_mph": 80.0,
-            "timestamp": datetime.now(),
-            "club": ClubType.IRON_9,
-            "spin_rpm": 6500.0,
-        }
-        values.update(overrides)
-        return Shot(**values)
-
-    def test_onboard_comparison_prints_every_metric_beside_its_comparator(self):
-        onboard = self._onboard_packet()
-        measurement = SimpleNamespace(angle_deg=13.0, horizontal_deg=-0.5)
-        club_path = SimpleNamespace(path_deg=2.0, candidate_attack_angle_deg=-4.0)
-
-        text = server_module.format_onboard_comparison(
-            self._comparison_shot(), onboard, measurement, club_path
-        )
-        header, rows = self._comparison_rows(text)
-
-        assert "shot 4 v1: valid" in header
-        assert "impact geometry" in header
-        assert "club 7 pts / ball 9 pts" in header
-        assert "ball_locked,impact_geometric" in header
-        assert set(rows) == {
-            "ball speed",
-            "club speed",
-            "launch V",
-            "launch H",
-            "club path",
-            "attack",
-            "spin rate",
-            "spin axis",
-            "impact range",
-            "smash",
-        }
-        # 60 m/s = 134.2 mph against the OPS 100.0 mph
-        assert "134.2 mph" in rows["ball speed"]
-        assert "conf 0.80 MEASURED" in rows["ball speed"]
-        assert "| OPS 100.0 mph  Δ +34.2" in rows["ball speed"]
-        assert "89.5 mph" in rows["club speed"]
-        assert "| OPS 80.0 mph  Δ +9.5" in rows["club speed"]
-        assert "| host 13.0°  Δ +1.5" in rows["launch V"]
-        assert "| host -0.5°  Δ -0.7" in rows["launch H"]
-        assert "| host 2.0°  Δ +0.5" in rows["club path"]
-        assert "| host cand -4.0°  Δ +1.0" in rows["attack"]
-        assert "1.60 m" in rows["impact range"]
-        assert "ESTIMATED" in rows["impact range"]
-        assert "|" not in rows["impact range"], "the OPS and host have no impact range"
-        assert "1.50" in rows["smash"]
-        assert "| OPS 1.25  Δ +0.25" in rows["smash"]
-
-    def test_onboard_comparison_shows_missing_values_without_deltas(self):
-        onboard = self._onboard_packet(verdict="partial", vertical=None, path=None)
-
-        text = server_module.format_onboard_comparison(
-            self._comparison_shot(club_speed_mph=None, spin_rpm=None), onboard, None, None
-        )
-        _, rows = self._comparison_rows(text)
-
-        assert "conf" not in rows["launch V"], "an invalid metric has no confidence to print"
-        assert rows["launch V"].rstrip().endswith("| host -")
-        assert rows["club path"].rstrip().endswith("| host -")
-        assert rows["club speed"].rstrip().endswith("| OPS -")
-        assert rows["spin rate"].rstrip().endswith("| OPS -")
-        assert rows["smash"].rstrip().endswith("| OPS -")
-        for label in ("launch V", "club path", "club speed", "spin rate", "smash"):
-            assert "Δ" not in rows[label]
-        assert "Δ +34.2" in rows["ball speed"], "metrics with both sides still compare"
-
-    def test_onboard_comparison_flags_implausible_values_and_withholds_their_delta(self):
-        from dataclasses import replace
-
-        onboard = self._onboard_packet()
-        metrics = dict(onboard.metrics)
-        metrics["ball_speed"] = replace(metrics["ball_speed"], implausible=True, fallback=True)
-        metrics["club_speed"] = replace(metrics["club_speed"], radial_only=True)
-        onboard = replace(onboard, metrics=metrics)
-
-        text = server_module.format_onboard_comparison(self._comparison_shot(), onboard, None, None)
-        _, rows = self._comparison_rows(text)
-
-        assert "[IMPLAUSIBLE,fallback]" in rows["ball speed"]
-        assert "Δ" not in rows["ball speed"], "an implausible value is never read as agreement"
-        assert "[radial]" in rows["club speed"]
-        assert "Δ +9.5" in rows["club speed"], "radial-only speeds are still usable"
-
-    def test_onboard_comparison_uses_host_candidate_path_when_none_accepted(self):
-        club_path = SimpleNamespace(path_deg=None, candidate_path_deg=1.0)
-
-        text = server_module.format_onboard_comparison(
-            self._comparison_shot(), self._onboard_packet(), None, club_path
-        )
-        _, rows = self._comparison_rows(text)
-
-        assert "| host cand 1.0°  Δ +1.5" in rows["club path"]
-
-    def test_onboard_comparison_prints_the_v2_impact_fit(self):
-        from dataclasses import replace
-
-        onboard = replace(
-            self._onboard_packet(),
-            version=2,
-            impact_fit={
-                "verdict": "fused",
-                "impact_us": 23100,
-                "spread_us": 180.0,
-                "refined_minus_trigger_us": -420.0,
-                "dropped": "club_out",
-                "no_lock": False,
-                "tracks": {
-                    "club_in": {"why": "ok", "points": 6, "speed_mps": 40.0},
-                    "club_out": {"why": "outlier", "points": 3, "speed_mps": 0.0},
-                    "ball_out": {"why": "ok", "points": 9, "speed_mps": 60.0},
-                },
+            raw=None,
+            dump_duration_s=11.3,
+            error="IWR6843 dump ended early (900 of 1000 bytes)",
+            valid=False,
+            sequence=4,
+            gate_event=None,
+            partial_capture={
+                "path": "/data/iwr6843/x.partial.l3dump",
+                "bytes": 900,
+                "expected_bytes": 1000,
+                "complete": False,
             },
         )
-
-        text = server_module.format_onboard_comparison(self._comparison_shot(), onboard, None, None)
-        header, rows = self._comparison_rows(text)
-
-        assert "v2" in header
-        fit = rows["impact fit"]
-        assert "fused" in fit
-        assert "refined-trigger -420 us" in fit
-        assert "spread 180 us" in fit
-        assert "dropped club_out" in fit
-        assert "no lock" not in fit
-        assert "club_in ok 89.5 mph" in fit
-        assert "club_out outlier;" not in fit and "club_out outlier," in fit
-        assert "ball_out ok 134.2 mph" in fit
-
-    def test_onboard_comparison_is_logged_on_each_onboard_shot(self, monkeypatch, caplog):
-        with caplog.at_level("INFO", logger=server_module.logger.name):
-            self._onboard_shot(monkeypatch, self._onboard_packet())
-
-        block = next(
-            r.getMessage() for r in caplog.records if "IWR6843 onboard shot" in r.getMessage()
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(capture=capture, measurement=None),
         )
-        assert "| OPS 100.0 mph  Δ +34.2" in block
-        assert "impact range" in block
+        logged = []
+        session = SimpleNamespace(
+            stats={"shots_detected": 2},
+            log_iwr6843_capture=lambda **kwargs: logged.append(kwargs),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: session)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *_args, **_kwargs: None)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert logged[0]["capture_path"] is None and logged[0]["capture_bytes"] == 0
+        assert logged[0]["partial_capture"] == capture.partial_capture
+
+    def test_iwr6843_horizontal_confidence_derived_from_coherence(self, monkeypatch):
+        measurement = SimpleNamespace(
+            accepted=True,
+            angle_deg=18.5,
+            horizontal_deg=2.25,
+            horizontal_confidence=0.63,
+            horizontal_status="hlcmf_v1_accepted",
+            n_snapshots=18,
+            n_frames=5,
+            component_std_deg=1.4,
+            to_dict=lambda: {
+                "estimator": "lcmf_v1",
+                "launch_angle_deg": 18.5,
+                "horizontal_deg": 2.25,
+                "horizontal_confidence": 0.63,
+            },
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=Path("/tmp/test.l3dump"),
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.launch_angle_vertical == pytest.approx(18.5)
+        assert shot.launch_angle_vertical_source == "radar"
+        assert shot.launch_angle_horizontal == pytest.approx(2.25)
+        assert shot.launch_angle_horizontal_source == "radar"
+        # Confidence is now derived from HLCMF-v0 coherence (0.63 here), not
+        # a hardcoded 0.95 -- see openflight.server.horizontal_confidence_from.
+        assert shot.launch_angle_horizontal_confidence == pytest.approx(0.63)
+
+    def test_unresolved_tee_range_is_reported_as_withheld_without_publishing_angle(
+        self, monkeypatch
+    ):
+        emitted = []
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=Path("/tmp/test.l3dump"),
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=None,
+                club_path=None,
+                withheld_reason="tee_range_unresolved",
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(
+            server_module.socketio,
+            "emit",
+            lambda event, payload: emitted.append((event, payload)),
+        )
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.launch_angle_vertical is None
+        assert emitted[-1][1]["iwr6843"] == {
+            "state": "withheld",
+            "reason": "tee_range_unresolved",
+        }
+
+    def test_debug_mode_exposes_rejected_club_candidates_without_promoting_them(self, monkeypatch):
+        measurement = SimpleNamespace(
+            accepted=False,
+            status="rejected_track_quality",
+            to_dict=lambda: {"status": "rejected_track_quality"},
+        )
+        club_path = SimpleNamespace(
+            accepted=False,
+            status="rejected_phase_span",
+            path_deg=None,
+            candidate_path_deg=5.8,
+            candidate_path_status="candidate_available",
+            candidate_attack_angle_deg=-4.9,
+            attack_angle_status="candidate_available",
+            to_dict=lambda: {
+                "status": "rejected_phase_span",
+                "candidate_path_deg": 5.8,
+                "candidate_attack_angle_deg": -4.9,
+            },
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=Path("/tmp/test.l3dump"),
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=club_path,
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "debug_mode", True)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.club_path_deg is None
+        assert shot.club_angle_deg is None
+        assert shot.experimental_club_path_deg == pytest.approx(5.8)
+        assert shot.experimental_club_path_status == "rejected_phase_span"
+        assert shot.experimental_attack_angle_deg == pytest.approx(-4.9)
+        assert shot.experimental_attack_angle_status == "candidate_available"
+
+    def test_non_debug_mode_emits_experimental_club_candidates(self, monkeypatch):
+        measurement = SimpleNamespace(
+            accepted=False,
+            status="rejected_track_quality",
+            to_dict=lambda: {"status": "rejected_track_quality"},
+        )
+        club_path = SimpleNamespace(
+            accepted=False,
+            status="rejected_phase_span",
+            path_deg=None,
+            candidate_path_deg=5.8,
+            candidate_path_status="candidate_noisy_fit",
+            candidate_attack_angle_deg=-4.9,
+            attack_angle_status="candidate_available",
+            to_dict=lambda: {},
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=None,
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=club_path,
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "debug_mode", False)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.club_path_deg is None
+        assert shot.club_angle_deg is None
+        assert shot.experimental_club_path_deg == pytest.approx(5.8)
+        assert shot.experimental_club_path_status == "candidate_noisy_fit"
+        assert shot.experimental_attack_angle_deg == pytest.approx(-4.9)
+        assert shot.experimental_attack_angle_status == "candidate_available"
+
+    def test_accepted_iwr_club_path_remains_experimental(self, monkeypatch):
+        measurement = SimpleNamespace(
+            accepted=False,
+            status="rejected_track_quality",
+            to_dict=lambda: {"status": "rejected_track_quality"},
+        )
+        club_path = SimpleNamespace(
+            accepted=True,
+            status="accepted",
+            path_deg=0.0,
+            confidence=0.82,
+            n_frames=5,
+            candidate_path_deg=2.6,
+            candidate_path_status="candidate_available",
+            candidate_attack_angle_deg=-4.1,
+            attack_angle_status="candidate_available",
+            to_dict=lambda: {"status": "accepted", "path_deg": 0.0},
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=None,
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            horizontal_phase_reference_rad=-0.5,
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=club_path,
+            ),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "debug_mode", False)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.club_path_deg is None
+        assert shot.club_angle_deg is None
+        assert shot.experimental_club_path_deg == pytest.approx(0.0)
+        assert shot.experimental_club_path_status == "accepted"
+        assert shot.experimental_attack_angle_deg == pytest.approx(-4.1)
+        assert shot.experimental_attack_angle_status == "candidate_available"
+
+    def test_debug_mode_exposes_club_rejection_without_candidate(self, monkeypatch):
+        measurement = SimpleNamespace(
+            accepted=False,
+            status="rejected_track_quality",
+            to_dict=lambda: {"status": "rejected_track_quality"},
+        )
+        club_path = SimpleNamespace(
+            accepted=False,
+            status="rejected_no_club_track",
+            path_deg=None,
+            candidate_path_deg=None,
+            candidate_path_status=None,
+            candidate_attack_angle_deg=None,
+            attack_angle_status=None,
+            to_dict=lambda: {"status": "rejected_no_club_track"},
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=None,
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=club_path,
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "debug_mode", True)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.experimental_club_path_deg is None
+        assert shot.experimental_club_path_status == "rejected_no_club_track"
+        assert shot.experimental_attack_angle_deg is None
+        assert shot.experimental_attack_angle_status == "rejected_no_club_track"
 
     def test_horizontal_fallback_does_not_invent_measurement_for_lcmf_angle(self, monkeypatch):
         monkeypatch.setattr(server_module, "iwr6843_runtime", SimpleNamespace())
@@ -1847,7 +1171,7 @@ class TestIWR6843ShotIntegration:
             angle_source="radar",
         )
 
-        server_module._ensure_user_facing_launch_angles(shot)
+        server_module._note_unmeasured_launch_angles(shot)
 
         assert shot.launch_angle_vertical == pytest.approx(17.42)
         assert shot.launch_angle_vertical_source == "radar"
@@ -1857,9 +1181,42 @@ class TestIWR6843ShotIntegration:
         assert shot.launch_angle_horizontal_source is None
         assert shot.launch_angle_horizontal_confidence is None
 
+    @pytest.mark.parametrize("bad", [math.nan, math.inf], ids=["nan", "inf"])
+    @pytest.mark.parametrize("fusion", [False, True], ids=["ops_only", "fusion"])
+    def test_a_non_finite_launch_angle_is_handled_exactly_like_a_missing_one(
+        self, monkeypatch, fusion, bad
+    ):
+        """No install fills anything in (owner decision 1): a NaN is a missing angle."""
+        monkeypatch.setattr(server_module, "iwr6843_runtime", SimpleNamespace() if fusion else None)
+        monkeypatch.setattr(server_module, "camera_capture_runtime", None)
+
+        def ensured(vertical, horizontal):
+            shot = Shot(
+                ball_speed_mph=100.0,
+                club_speed_mph=80.0,
+                timestamp=datetime(2026, 10, 11, 9, 0, 0),
+                club=ClubType.IRON_9,
+                launch_angle_vertical=vertical,
+                launch_angle_horizontal=horizontal,
+            )
+            server_module._note_unmeasured_launch_angles(shot)
+            return shot
+
+        with_bad, with_none = ensured(bad, bad), ensured(None, None)
+        for name in (
+            "launch_angle_vertical_source",
+            "launch_angle_horizontal_source",
+            "launch_angle_confidence",
+            "launch_angle_horizontal_confidence",
+            "angle_source",
+        ):
+            assert getattr(with_bad, name) == getattr(with_none, name) is None, name
+        assert with_none.launch_angle_vertical is None
+        assert with_none.launch_angle_horizontal is None
+
     def test_missing_ti_capture_preserves_ops_shot(self, monkeypatch):
         emitted = []
-        runtime = FakeIWRRuntime(
+        runtime = SimpleNamespace(
             process_shot=lambda **kwargs: SimpleNamespace(capture=None, measurement=None)
         )
         monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
@@ -1887,6 +1244,57 @@ class TestIWR6843ShotIntegration:
                     "iwr6843": {
                         "state": "error",
                         "reason": "no capture matched the OPS impact timestamp",
+                    },
+                },
+            )
+        ]
+
+    def test_rejected_ti_measurement_updates_existing_trigger_row(self, monkeypatch):
+        emitted = []
+        measurement = SimpleNamespace(
+            accepted=False,
+            status="rejected_track_quality",
+            to_dict=lambda: {"status": "rejected_track_quality"},
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=Path("/tmp/test.l3dump"),
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=None,
+            )
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(
+            server_module.socketio,
+            "emit",
+            lambda event, payload: emitted.append((event, payload)),
+        )
+        shot = Shot(
+            ball_speed_mph=100.0,
+            timestamp=datetime.now(),
+            club=ClubType.IRON_9,
+        )
+
+        server_module._process_iwr6843_angle(shot)
+
+        assert emitted == [
+            (
+                "trigger_diagnostic_update",
+                {
+                    "timestamp": shot.timestamp.isoformat(),
+                    "iwr6843": {
+                        "state": "rejected",
+                        "reason": "rejected_track_quality",
                     },
                 },
             )
@@ -2169,15 +1577,17 @@ class TestShotToDict:
         raw = shot.to_dict()
         result = shot_to_dict(shot)
 
-        assert set(result) == set(raw) - {"mode", "readings", "readings_count"}
+        assert set(result) == set(raw) - {"mode", "readings", "readings_count"} | {
+            "metrics_not_measured"
+        }
         assert result["ball_speed_mph"] == 150.5
         assert result["club_speed_mph"] == 103.2
         assert result["club"] == "driver"
         assert result["profile_name"] == ""
         assert result["timestamp"] == "2024-01-15T10:30:00"
-        assert "estimated_carry_yards" in result
-        assert "carry_range" in result
-        assert len(result["carry_range"]) == 2
+        # the upstream schema keeps the table-carry keys, null on every install (decision 1)
+        assert result["estimated_carry_yards"] is None
+        assert result["carry_range"] is None
 
     def test_null_club_speed(self):
         """Shot without club speed should have null in dict."""
@@ -2248,7 +1658,7 @@ class TestShotToDict:
         assert result["experimental_camera_iwr_delta_deg"] == -17.3
         assert "iwr6843_ball_range_evidence" not in result
 
-    def test_live_fusion_selects_camera_and_preserves_iwr(self, monkeypatch, tmp_path):
+    def test_live_fusion_keeps_radar_without_comparable_uncertainties(self, monkeypatch, tmp_path):
         import numpy as np
 
         from openflight.camera import ball_flight
@@ -2266,11 +1676,15 @@ class TestShotToDict:
 
         np.savez(
             tmp_path / "frames.npz",
-            frames=np.zeros((8, 4, 4), dtype=np.uint8),
+            frames=np.zeros((8, 400, 640), dtype=np.uint8),
             host_timestamp_ns=np.arange(8, dtype=np.int64),
             trigger_host_timestamp_ns=np.int64(3),
         )
-        monkeypatch.setattr(ball_flight, "estimate_horizontal_launch", fake_estimate)
+        monkeypatch.setattr(
+            ball_flight,
+            "estimate_camera_ball_flight",
+            fake_estimate,
+        )
         monkeypatch.setattr(
             server_module,
             "iwr6843_runtime",
@@ -2286,7 +1700,6 @@ class TestShotToDict:
             server_module,
             "camera_capture_config",
             {
-                "shot_analysis_enabled": True,
                 "mount_height_m": 0.20955,
                 "lateral_offset_m": 0.0762,
                 "horizontal_offset_deg": -0.45,
@@ -2299,8 +1712,6 @@ class TestShotToDict:
         shot = Shot(
             ball_speed_mph=110.0,
             timestamp=datetime.now(),
-            launch_angle_vertical=32.0,
-            launch_angle_vertical_source="radar",
             launch_angle_horizontal=17.9,
             launch_angle_horizontal_confidence=0.8,
             launch_angle_horizontal_source="radar",
@@ -2310,79 +1721,47 @@ class TestShotToDict:
         )
         capture = SimpleNamespace(valid=True, path=tmp_path)
 
-        reference_ball = object()
-        server_module._fuse_camera_ball_flight(shot, capture, reference_ball=reference_ball)
+        server_module._fuse_camera_ball_flight(shot, capture)
 
-        assert shot.launch_angle_horizontal == 0.6
-        assert shot.launch_angle_horizontal_source == "camera_assisted_experimental"
+        assert shot.launch_angle_horizontal == 17.9
+        assert shot.launch_angle_horizontal_source == "radar"
+        assert shot.experimental_camera_horizontal_deg == 0.6
         assert shot.experimental_camera_horizontal_status == "camera_assisted_high"
         assert shot.iwr6843_horizontal_deg == 17.9
         assert estimate_call["geometry"].horizontal_offset_deg == -0.45
         assert estimate_call["geometry"].camera_lateral_offset_m == 0.0762
         assert estimate_call["geometry"].roll_correction_deg == 2.8
         assert estimate_call["geometry"].horizontal_pixel_sign == -1.0
-        assert estimate_call["reference_ball"] is reference_ball
-        assert estimate_call["vertical_deg"] == 32.0
-        assert estimate_call["vertical_source"] == "radar"
+        assert "ball_tracker" not in estimate_call
+        assert estimate_call["geometry"].ball_lateral_offset_m == 0.0
 
-    def test_legacy_camera_fusion_remains_default(self, monkeypatch, tmp_path):
+    def _fuse_with_camera_estimate(self, monkeypatch, tmp_path, estimate, shot):
         from openflight.camera import ball_flight
 
-        estimate_call = {}
-
-        def fake_legacy_estimate(*_args, **kwargs):
-            estimate_call.update(kwargs)
-            return ball_flight.CameraBallEstimate(status="rejected_track_support")
-
-        monkeypatch.setattr(ball_flight, "estimate_camera_ball_flight", fake_legacy_estimate)
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((8, 400, 640), dtype=np.uint8),
+            host_timestamp_ns=np.arange(8, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(3),
+        )
         monkeypatch.setattr(
-            ball_flight,
-            "estimate_horizontal_launch",
-            lambda *_args, **_kwargs: pytest.fail("opt-in estimator should not run"),
+            ball_flight, "estimate_camera_ball_flight", lambda *_args, **_kwargs: estimate
         )
         monkeypatch.setattr(
             server_module,
             "iwr6843_runtime",
             SimpleNamespace(
                 calibration=SimpleNamespace(
-                    tee_range_m=1.524,
-                    radar_height_m=0.15875,
-                    tee_ball_height_m=0.04,
+                    tee_range_m=1.524, radar_height_m=0.15875, tee_ball_height_m=0.04
                 )
             ),
         )
         monkeypatch.setattr(
             server_module,
             "camera_capture_config",
-            {
-                "mount_height_m": 0.20955,
-                "width": 640,
-                "height": 400,
-            },
+            {"mount_height_m": 0.20955, "width": 640, "height": 400},
         )
-        tracker = object()
-        monkeypatch.setattr(server_module, "camera_ball_flight_reference_tracker", tracker)
-        archive = {
-            "frames": np.zeros((8, 4, 4), dtype=np.uint8),
-            "host_timestamp_ns": np.arange(8, dtype=np.int64),
-            "trigger_host_timestamp_ns": np.int64(3),
-        }
-        (tmp_path / "frames.npz").touch()
-        range_evidence = object()
-        shot = Shot(
-            ball_speed_mph=110.0,
-            timestamp=datetime.now(),
-            iwr6843_ball_range_evidence=range_evidence,
-        )
-
-        server_module._fuse_camera_ball_flight(
-            shot,
-            SimpleNamespace(valid=True, path=tmp_path),
-            archive,
-        )
-
-        assert estimate_call["range_evidence"] is range_evidence
-        assert estimate_call["ball_tracker"] is tracker
+        server_module._fuse_camera_ball_flight(shot, SimpleNamespace(valid=True, path=tmp_path))
 
     def test_live_fusion_without_camera_preserves_radar_horizontal(self):
         shot = Shot(
@@ -2406,11 +1785,6 @@ class TestShotToDict:
 
     def test_live_camera_fusion_loads_capture_archive_once(self, monkeypatch, tmp_path):
         """Horizontal and club delivery should share one NPZ decode per shot."""
-        monkeypatch.setattr(
-            server_module,
-            "camera_capture_config",
-            {"shot_analysis_enabled": True},
-        )
         np.savez(
             tmp_path / "frames.npz",
             frames=np.zeros((8, 4, 4), dtype=np.uint8),
@@ -2428,84 +1802,267 @@ class TestShotToDict:
 
         monkeypatch.setattr(np, "load", counted_load)
         fused_archives = []
-        reference_ball = object()
-        monkeypatch.setattr(
-            "openflight.camera.club_motion.detect_impact_reference_ball",
-            lambda *_args, **_kwargs: reference_ball,
-        )
         monkeypatch.setattr(
             server_module,
             "_fuse_camera_ball_flight",
-            lambda _shot, _capture, archive, *, reference_ball: fused_archives.append(
-                (archive, reference_ball)
-            ),
+            lambda _shot, _capture, archive: fused_archives.append(archive),
         )
         monkeypatch.setattr(
             server_module,
             "_fuse_camera_club_delivery",
-            lambda _shot, _capture, archive, *, reference_ball: fused_archives.append(
-                (archive, reference_ball)
-            ),
+            lambda _shot, _capture, archive: fused_archives.append(archive),
         )
         shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now())
 
-        elapsed_ms = server_module._fuse_camera_measurements(shot, capture)
+        server_module._fuse_camera_measurements(shot, capture)
 
-        assert loads == [tmp_path / "frames.npz"]
+        assert len(loads) == 1
         assert len(fused_archives) == 2
-        assert fused_archives[0][0] is fused_archives[1][0]
-        assert fused_archives[0][0]["frames"].shape == (8, 4, 4)
-        assert fused_archives[0][1] is reference_ball
-        assert fused_archives[1][1] is reference_ball
-        assert elapsed_ms >= 0.0
+        assert fused_archives[0] is fused_archives[1]
+        assert fused_archives[0]["frames"].shape == (8, 4, 4)
 
-    def test_live_camera_fusion_continues_when_impact_anchor_fails(self, monkeypatch):
+    def test_camera_fusion_uses_registered_session_after_logger_switch(self, monkeypatch, tmp_path):
+        """Deferred enrichment must not bind an old shot to a newer session."""
+        from openflight.camera import fusion_processing
+        from openflight.camera.geometry_contract import EffectiveCameraGeometryInputs
+
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((8, 4, 4), dtype=np.uint8),
+            host_timestamp_ns=np.arange(8, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(3),
+            pre_trigger_count=np.int32(4),
+        )
+        capture = SimpleNamespace(valid=True, path=tmp_path, metadata={})
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=4)
+        shot.camera_fusion_session_uuid = "session-old"
+        monkeypatch.setattr(
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
+        )
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(calibration=SimpleNamespace())
+        )
+        monkeypatch.setattr(server_module, "camera_capture_config", {})
+        monkeypatch.setattr(
+            server_module,
+            "get_session_logger",
+            lambda: SimpleNamespace(active_session_uuid="session-new"),
+        )
+        monkeypatch.setattr(
+            EffectiveCameraGeometryInputs,
+            "from_live",
+            lambda *_a, **_k: SimpleNamespace(),
+        )
+        seen = {}
+
+        def fake_build_context(**kwargs):
+            seen.update(kwargs)
+            return {"sha256": "context"}
+
+        monkeypatch.setattr(fusion_processing, "build_context", fake_build_context)
+        monkeypatch.setattr(
+            fusion_processing,
+            "process_camera_fusion",
+            lambda *_a: {
+                "horizontal_decision": {
+                    "camera_horizontal_deg": None,
+                    "confidence": None,
+                    "source": "iwr_fallback",
+                    "status": "withheld",
+                    "camera_iwr_delta_deg": None,
+                    "selected_deg": None,
+                },
+                "ball_estimate": {"confidence_tier": "withheld", "status": "rejected"},
+                "club_delivery": {
+                    "attack_angle_deg": None,
+                    "club_path_deg": None,
+                    "status": "rejected",
+                    "attack_confidence_tier": "withheld",
+                    "path_confidence_tier": "withheld",
+                },
+                "errors": {},
+            },
+        )
+
+        server_module._fuse_camera_measurements(shot, capture)
+
+        assert seen["session_uuid"] == "session-old"
+        assert shot.camera_fusion_context == {"sha256": "context"}
+
+    def test_camera_fusion_freezes_the_lens_focal_length_for_the_capture_width(
+        self, monkeypatch, tmp_path
+    ):
+        """The ball stage sizes the resting ball from its distance with the lens's focal."""
+        from openflight.camera import fusion_processing
+        from openflight.camera.geometry_contract import EffectiveCameraGeometryInputs
+
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((8, 4, 1280), dtype=np.uint8),
+            host_timestamp_ns=np.arange(8, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(3),
+            pre_trigger_count=np.int32(4),
+        )
+        capture = SimpleNamespace(valid=True, path=tmp_path, metadata={})
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=4)
+        shot.camera_fusion_session_uuid = "session-a"
+        monkeypatch.setattr(
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
+        )
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(calibration=SimpleNamespace())
+        )
+        monkeypatch.setattr(server_module, "camera_capture_config", {})
+        monkeypatch.setattr(
+            server_module,
+            "rig_geometry_config",
+            {"lens": {"focal_px_by_arm": {"arm5": 2000.0001, "arm6": 1000.0001}}},
+        )
+        monkeypatch.setattr(
+            EffectiveCameraGeometryInputs, "from_live", lambda *_a, **_k: SimpleNamespace()
+        )
+        seen = {}
+
+        def fake_build_context(**kwargs):
+            seen.update(kwargs)
+            raise ValueError("stop after freezing the context")
+
+        monkeypatch.setattr(fusion_processing, "build_context", fake_build_context)
+
+        server_module._fuse_camera_measurements(shot, capture)
+
+        assert seen["lens_focal_px"] == pytest.approx(2000.0001)
+
+    def test_live_camera_fusion_matches_shared_core_replay(self, monkeypatch, tmp_path):
+        from openflight.camera.fusion_processing import process_camera_fusion
+
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((20, 6, 8), dtype=np.uint8),
+            host_timestamp_ns=np.arange(20, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(10),
+            pre_trigger_count=np.int32(10),
+        )
+        capture = SimpleNamespace(valid=True, path=tmp_path, metadata={})
+        calibration = SimpleNamespace(
+            tee_range_m=1.5, radar_height_m=0.051, tee_ball_height_m=0.021
+        )
+        monkeypatch.setattr(
+            server_module,
+            "camera_capture_runtime",
+            SimpleNamespace(camera_analysis_eligible=True),
+        )
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(calibration=calibration)
+        )
         monkeypatch.setattr(
             server_module,
             "camera_capture_config",
-            {"shot_analysis_enabled": True},
+            {
+                "mount_height_m": 0.095,
+                "width": 8,
+                "height": 6,
+                "forward_offset_m": 0.03,
+            },
         )
-        archive = {
-            "frames": np.zeros((20, 4, 4), dtype=np.uint8),
-            "host_timestamp_ns": np.arange(20, dtype=np.int64),
-            "trigger_host_timestamp_ns": np.int64(10),
-        }
-        monkeypatch.setattr(server_module, "_load_camera_capture_archive", lambda _capture: archive)
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=4)
+        shot.camera_fusion_session_uuid = "session-a"
+
+        server_module._fuse_camera_measurements(shot, capture)
+        archive = server_module._load_camera_capture_archive(capture)
+        replay = process_camera_fusion(shot.camera_fusion_context, archive)
+
+        assert shot.camera_fusion_processing == replay
+        assert shot.experimental_fused_status == replay["club_delivery"]["status"]
+        assert shot.experimental_camera_horizontal_status.startswith(
+            replay["horizontal_decision"]["status"]
+        )
+
+    def test_live_camera_fusion_carries_the_club_stage_notes(self, monkeypatch, tmp_path):
+        """The club stage's labels reach the shot beside its values."""
+
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((24, 6, 8), dtype=np.uint8),
+            host_timestamp_ns=np.arange(24, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(10),
+            pre_trigger_count=np.int32(10),
+        )
+        capture = SimpleNamespace(valid=True, path=tmp_path, metadata={})
+        calibration = SimpleNamespace(
+            tee_range_m=1.5, radar_height_m=0.051, tee_ball_height_m=0.021
+        )
         monkeypatch.setattr(
-            "openflight.camera.club_motion.detect_impact_reference_ball",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("opencv unavailable")),
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
         )
-        reference_balls = []
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(calibration=calibration)
+        )
         monkeypatch.setattr(
             server_module,
-            "_fuse_camera_ball_flight",
-            lambda _shot, _capture, _archive, *, reference_ball: reference_balls.append(
-                reference_ball
+            "camera_capture_config",
+            {"mount_height_m": 0.095, "width": 8, "height": 6, "forward_offset_m": 0.03},
+        )
+        shot = Shot(
+            ball_speed_mph=100.0, club_speed_mph=80.0, timestamp=datetime.now(), shot_number=4
+        )
+        shot.camera_fusion_session_uuid = "session-a"
+
+        server_module._fuse_camera_measurements(shot, capture)
+
+        notes = shot.camera_fusion_processing["club_delivery"]["notes"]
+        assert any(note.startswith("scene dim") for note in notes)
+        assert [f"club: {note}" for note in notes] == [
+            note for note in shot.camera_notes if note.startswith("club: ")
+        ]
+
+    def test_a_swing_without_a_tee_range_names_it_on_the_camera(self, monkeypatch, tmp_path):
+        """The tee contract stands; the shot says what it lacked."""
+        from openflight.camera.geometry_contract import NO_TEE_RANGE
+
+        np.savez(
+            tmp_path / "frames.npz",
+            frames=np.zeros((20, 6, 8), dtype=np.uint8),
+            host_timestamp_ns=np.arange(20, dtype=np.int64),
+            trigger_host_timestamp_ns=np.int64(10),
+            pre_trigger_count=np.int32(10),
+        )
+        monkeypatch.setattr(
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
+        )
+        monkeypatch.setattr(
+            server_module,
+            "iwr6843_runtime",
+            SimpleNamespace(
+                calibration=SimpleNamespace(
+                    tee_range_m=None, radar_height_m=0.051, tee_ball_height_m=0.021
+                )
             ),
         )
         monkeypatch.setattr(
             server_module,
-            "_fuse_camera_club_delivery",
-            lambda _shot, _capture, _archive, *, reference_ball: reference_balls.append(
-                reference_ball
-            ),
+            "camera_capture_config",
+            {"mount_height_m": 0.095, "width": 8, "height": 6},
+        )
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=4)
+        shot.camera_fusion_session_uuid = "session-a"
+
+        server_module._fuse_camera_measurements(
+            shot, SimpleNamespace(valid=True, path=tmp_path, metadata={})
         )
 
-        elapsed_ms = server_module._fuse_camera_measurements(
-            Shot(ball_speed_mph=100.0, timestamp=datetime.now()),
-            SimpleNamespace(valid=True),
-        )
+        assert shot.camera_fusion_context["available"] is False
+        assert NO_TEE_RANGE in shot.camera_notes
 
-        assert reference_balls == [None, None]
-        assert elapsed_ms >= 0.0
-
-    def test_live_camera_fusion_withholds_dark_frames_and_preserves_iwr(self, monkeypatch):
+    def test_live_camera_fusion_labels_dark_frames_and_preserves_iwr(self, monkeypatch):
+        """Ineligible lighting is a note; the camera stages still run."""
         runtime = SimpleNamespace(camera_analysis_eligible=False)
         monkeypatch.setattr(server_module, "camera_capture_runtime", runtime)
+        decoded = []
         monkeypatch.setattr(
             server_module,
             "_load_camera_capture_archive",
-            lambda _capture: pytest.fail("dark camera frames should not be decoded"),
+            lambda _capture: decoded.append(True),
         )
         shot = Shot(
             ball_speed_mph=110.0,
@@ -2519,33 +2076,140 @@ class TestShotToDict:
 
         server_module._fuse_camera_measurements(shot, SimpleNamespace(valid=True))
 
+        assert decoded == [True]
         assert shot.launch_angle_horizontal == -1.8
         assert shot.launch_angle_horizontal_source == "radar"
-        assert shot.experimental_camera_horizontal_status == "rejected_lighting_quality"
-        assert shot.experimental_fused_status == "rejected_lighting_quality"
-        assert shot.experimental_fused_attack_angle_deg is None
-        assert shot.experimental_fused_club_path_deg is None
+        assert shot.camera_notes == ["lighting: capture-time lighting was not analysis eligible"]
+        assert shot.experimental_fused_status != "rejected_lighting_quality"
+        assert shot_to_dict(shot)["camera_notes"] == shot.camera_notes
+
+    def test_requested_calibrated_fusion_rejects_missing_mode_evidence_without_stopping_baseline(
+        self, monkeypatch
+    ):
+        from openflight.camera.calibrated_projection import CalibrationPair, CalibrationSet
+
+        # a pair for the clip's own 8x6 frames, whose capture lacks the mode evidence
+        pair = CalibrationPair(mode=(8, 6), optical={"candidate": {}}, placement={})
+        monkeypatch.setattr(server_module, "camera_calibration_set", CalibrationSet(pairs=(pair,)))
+        monkeypatch.setattr(server_module, "camera_lens", None)
+        monkeypatch.setattr(
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
+        )
+        monkeypatch.setattr(
+            server_module,
+            "iwr6843_runtime",
+            SimpleNamespace(
+                calibration=SimpleNamespace(
+                    tee_range_m=1.5, radar_height_m=0.051, tee_ball_height_m=0.021
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            server_module,
+            "camera_capture_config",
+            {"mount_height_m": 0.095, "width": 8, "height": 6},
+        )
+        monkeypatch.setattr(
+            server_module,
+            "_load_camera_capture_archive",
+            lambda _capture: {
+                "frames": np.zeros((4, 6, 8), np.uint8),
+                "host_timestamp_ns": np.arange(4, dtype=np.int64),
+                "trigger_host_timestamp_ns": np.int64(2),
+                "pre_trigger_count": np.int32(2),
+                "_capture_npz_sha256": "hash",
+            },
+        )
+        baseline = []
+        monkeypatch.setattr(
+            server_module,
+            "_fuse_camera_ball_flight",
+            lambda *_args: baseline.append("ball"),
+        )
+        monkeypatch.setattr(
+            server_module,
+            "_fuse_camera_club_delivery",
+            lambda *_args: baseline.append("club"),
+        )
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=1)
+        shot.camera_fusion_session_uuid = "session"
+        server_module._fuse_camera_measurements(shot, SimpleNamespace(valid=True, metadata={}))
+        assert shot.calibrated_camera_status == "rejected"
+        assert "capture_mode evidence" in shot.calibrated_camera_reason
+        assert baseline == ["ball", "club"]
 
     def test_camera_fusion_uses_capture_time_exposure_state(self, monkeypatch):
         runtime = SimpleNamespace(camera_analysis_eligible=True)
         monkeypatch.setattr(server_module, "camera_capture_runtime", runtime)
-        monkeypatch.setattr(
-            server_module,
-            "_load_camera_capture_archive",
-            lambda _capture: pytest.fail("ineligible capture should not be decoded"),
-        )
+        monkeypatch.setattr(server_module, "_load_camera_capture_archive", lambda _capture: None)
         shot = Shot(ball_speed_mph=110.0, timestamp=datetime.now())
         capture = SimpleNamespace(
             valid=True,
-            metadata={"auto_exposure": {"analysis_eligible": False}},
+            metadata={
+                "auto_exposure": {
+                    "analysis_eligible": False,
+                    "analysis_eligibility": {
+                        "rule": "setup_ball",
+                        "reason": "too bright for the ball: 83% of it is clipped",
+                    },
+                }
+            },
         )
 
         server_module._fuse_camera_measurements(shot, capture)
 
-        assert shot.experimental_fused_status == "rejected_lighting_quality"
+        # the clip's own judgement, not the runtime's current one, labels the shot
+        assert "lighting: too bright for the ball: 83% of it is clipped" in shot.camera_notes
+        assert shot.experimental_fused_status != "rejected_lighting_quality"
+
+    @pytest.mark.parametrize(
+        ("auto_exposure", "applied_exposure_us", "status"),
+        [
+            (
+                {
+                    "analysis_eligible": True,
+                    "exposure_us": 8000,
+                    "gain": 2.0,
+                    "controls_purpose": "still_photo",
+                },
+                8000,
+                "rejected_still_photo_controls_active",
+            ),
+            (
+                {
+                    "analysis_eligible": True,
+                    "exposure_us": 300,
+                    "gain": 8.0,
+                    "controls_purpose": "capture",
+                },
+                1250,
+                "rejected_applied_controls_mismatch",
+            ),
+        ],
+    )
+    def test_optical_provenance_failures_label_the_camera_metrics(
+        self, monkeypatch, auto_exposure, applied_exposure_us, status
+    ):
+        """The optical-quality verdict is recorded and noted, not a refusal."""
+        monkeypatch.setattr(
+            server_module, "camera_capture_runtime", SimpleNamespace(camera_analysis_eligible=True)
+        )
+        archive = {
+            "exposure_us": np.full(4, applied_exposure_us, dtype=np.int32),
+            "analogue_gain": np.full(4, auto_exposure["gain"], dtype=np.float32),
+        }
+        shot = Shot(ball_speed_mph=110.0, timestamp=datetime.now())
+        capture = SimpleNamespace(valid=True, metadata={"auto_exposure": auto_exposure})
+
+        server_module._fuse_camera_measurements(shot, capture, archive)
+        result = shot_to_dict(shot)
+
+        assert shot.experimental_fused_status != status
+        assert f"optical quality: {status.removeprefix('rejected_')}" in shot.camera_notes
+        assert result["camera_optical_quality"]["status"] == "withheld"
+        assert result["camera_optical_quality"]["applied"]["exposure_us"] == applied_exposure_us
 
     def test_angle_source_none_by_default(self):
-        """Shot without angle source should have None."""
         shot = Shot(
             ball_speed_mph=150.0,
             timestamp=datetime.now(),
@@ -2599,6 +2263,150 @@ class TestShotToDict:
         assert result["spin_phase_agreement_pct"] == 2.1
         assert result["spin_phase_confirmed"] is True
         assert result["spin_rejection_reason"] == "SNR too low (2.96, need 3.0)"
+
+    @staticmethod
+    def _float_fields():
+        hints = typing.get_type_hints(Shot)
+        return [f.name for f in dataclasses.fields(Shot) if "float" in str(hints[f.name])]
+
+    def test_float_field_list_is_not_empty(self):
+        assert "launch_angle_vertical" in self._float_fields()
+        assert len(self._float_fields()) > 30
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "inf", "-inf"])
+    def test_no_non_finite_float_field_raises_or_leaks_into_the_payload(self, bad):
+        """A shot is never dropped; a non-finite metric goes out as null."""
+        for name in self._float_fields():
+            shot = Shot(ball_speed_mph=120.0, timestamp=datetime(2026, 10, 11, 9, 0, 0))
+            setattr(shot, name, bad)
+            result = shot_to_dict(shot)
+            json.dumps(result, allow_nan=False)
+            if name not in result:  # a field the UI schema doesn't carry
+                continue
+            assert result[name] is None, name
+            assert {"id": name, "reason": f"non_finite_value:{bad!r}"} in result[
+                "metrics_not_measured"
+            ], name
+
+    def test_a_non_finite_launch_leaves_carry_on_its_no_launch_path(self):
+        """A non-finite value is a missing value: carry is the no-launch carry."""
+        when = datetime(2026, 10, 11, 9, 0, 0)
+        result = shot_to_dict(
+            Shot(ball_speed_mph=120.0, timestamp=when, launch_angle_vertical=math.nan)
+        )
+        no_launch = shot_to_dict(Shot(ball_speed_mph=120.0, timestamp=when))
+        assert result["metrics_not_measured"] == [
+            {"id": "launch_angle_vertical", "reason": "non_finite_value:nan"}
+        ]
+        assert result["estimated_carry_yards"] == no_launch["estimated_carry_yards"]
+        assert result["carry_range"] == no_launch["carry_range"]
+
+    def test_a_derived_non_finite_metric_is_nulled_and_named(self):
+        """Smash factor derives from an infinite ball speed; it is named (no table carry)."""
+        result = shot_to_dict(
+            Shot(
+                ball_speed_mph=math.inf,
+                club_speed_mph=100.0,
+                timestamp=datetime(2026, 10, 11, 9, 0, 0),
+            )
+        )
+        assert result["smash_factor"] is None
+        assert result["estimated_carry_yards"] is None
+        assert result["carry_range"] is None
+        assert result["metrics_not_measured"] == [
+            {"id": "ball_speed_mph", "reason": "non_finite_value:inf"},
+            {"id": "smash_factor", "reason": "non_finite_value:inf"},
+        ]
+        json.dumps(result, allow_nan=False)
+
+    def test_a_nulled_smash_factor_keeps_no_radial_ratio_label(self):
+        """The radial-ratio label goes out only beside a smash value it describes."""
+        result = shot_to_dict(
+            Shot(
+                ball_speed_mph=math.inf,
+                club_speed_mph=100.0,
+                timestamp=datetime(2026, 10, 12, 9, 0, 0),
+                smash_factor_status="radial_ratio",
+            )
+        )
+        assert result["smash_factor"] is None
+        assert result["smash_factor_status"] is None
+
+    def test_a_radial_ratio_label_reaches_the_payload(self):
+        result = shot_to_dict(
+            Shot(
+                ball_speed_mph=150.0,
+                club_speed_mph=103.789,
+                timestamp=datetime(2026, 10, 12, 9, 0, 0),
+                smash_factor_status="radial_ratio",
+            )
+        )
+        assert result["smash_factor"] == 1.45
+        assert result["smash_factor_status"] == "radial_ratio"
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf], ids=["nan", "inf"])
+    def test_a_nulled_metric_keeps_no_measuring_source_label(self, bad):
+        """A value nulled for being non-finite reads like a missing one: its source is None."""
+        when = datetime(2026, 10, 11, 9, 0, 0)
+        result = shot_to_dict(
+            Shot(
+                ball_speed_mph=120.0,
+                timestamp=when,
+                launch_angle_vertical=bad,
+                launch_angle_vertical_source="radar",
+                angle_source="radar",
+                launch_angle_horizontal=bad,
+                launch_angle_horizontal_source="camera",
+                spin_rpm=bad,
+                spin_source="calculated",
+                experimental_face_angle_deg=bad,
+                experimental_face_angle_path_source="camera",
+                experimental_face_angle_launch_source="camera",
+            )
+        )
+        missing = shot_to_dict(Shot(ball_speed_mph=120.0, timestamp=when))
+        for label in (
+            "launch_angle_vertical_source",
+            "angle_source",
+            "launch_angle_horizontal_source",
+            "spin_source",
+            "experimental_face_angle_path_source",
+            "experimental_face_angle_launch_source",
+        ):
+            assert result[label] is None, label
+            assert result[label] == missing[label], label
+
+    def test_a_finite_metric_keeps_its_source_when_another_is_nulled(self):
+        result = shot_to_dict(
+            Shot(
+                ball_speed_mph=120.0,
+                timestamp=datetime(2026, 10, 11, 9, 0, 0),
+                launch_angle_vertical=14.0,
+                launch_angle_vertical_source="radar",
+                angle_source="radar",
+                launch_angle_horizontal=math.nan,
+                launch_angle_horizontal_source="radar",
+            )
+        )
+        assert result["launch_angle_vertical_source"] == result["angle_source"] == "radar"
+        assert result["launch_angle_horizontal_source"] is None
+
+    def test_nested_non_finite_values_are_nulled_and_named_by_path(self):
+        shot = Shot(
+            ball_speed_mph=120.0,
+            timestamp=datetime(2026, 10, 11, 9, 0, 0),
+            inclinometer={"pitch_deg": math.nan, "roll_deg": 1.5},
+        )
+        result = shot_to_dict(shot)
+        assert result["inclinometer"] == {"pitch_deg": None, "roll_deg": 1.5}
+        assert result["metrics_not_measured"] == [
+            {"id": "inclinometer.pitch_deg", "reason": "non_finite_value:nan"}
+        ]
+
+    def test_a_finite_shot_names_nothing_not_measured(self):
+        result = shot_to_dict(Shot(ball_speed_mph=120.0, timestamp=datetime.now()))
+        assert result["metrics_not_measured"] is None
+        json.dumps(result, allow_nan=False)
 
 
 class TestSessionStateClub:
@@ -3724,12 +3532,13 @@ class TestKLD7PostShotCaptureDelay:
         assert sleeps == []
 
 
-class TestOnShotDetected:
-    """Tests for live shot processing in the server."""
+class OnShotDetectedHelpers:
+    """Fixtures and helpers for live shot processing tests (shared by other test files)."""
 
     @pytest.fixture(autouse=True)
-    def _reset_ordered_pipeline(self):
+    def _reset_ordered_pipeline(self, monkeypatch):
         server_module._reset_shot_sequence()
+        monkeypatch.setattr(server_module, "_deferred_shot_enrichment", deque())
         yield
         _wait_for_shot_finalization_idle()
 
@@ -3737,6 +3546,7 @@ class TestOnShotDetected:
         def __init__(self):
             self.stats = {"shots_detected": 0}
             self.shots = []
+            self.shot_updates = []
             self.rolling_buffer_captures = []
             self.iwr6843_captures = []
             self.camera_captures = []
@@ -3752,6 +3562,14 @@ class TestOnShotDetected:
             self.shots.append(shot_data)
             if len(self.shots) == 4:
                 self.all_shots_logged.set()
+
+        def log_shot_update(self, shot, pipeline_ms=None, *, update, expected_session_uuid=None):
+            del expected_session_uuid
+            shot_data = shot.to_dict()
+            shot_data["pipeline_ms"] = pipeline_ms
+            shot_data["update"] = update
+            self.shot_updates.append(shot_data)
+            return True
 
         def log_iwr6843_capture(self, **capture_data):
             self.iwr6843_captures.append(capture_data)
@@ -3784,7 +3602,6 @@ class TestOnShotDetected:
         monkeypatch.setattr(server_module, "kld7_horizontal", None)
         monkeypatch.setattr(server_module, "camera_capture_runtime", None)
         monkeypatch.setattr(server_module, "ball_speed_correction_enabled", False)
-        monkeypatch.setattr(server_module, "calculated_spin_enabled", False)
         monkeypatch.setattr(server_module, "ballistics_enabled", False)
         monkeypatch.setattr(server_module, "debug_mode", False)
         monkeypatch.setattr(server_module, "sim_connectors", [])
@@ -3801,18 +3618,19 @@ class TestOnShotDetected:
         return [
             payload
             for event, payload in emitted
-            if event == "shot_update" and payload.get("enrichment", {}).get("status") != "skipped"
+            # "enrichment" marks a status notice (skipped/pending), not a result
+            if event == "shot_update" and "enrichment" not in payload
         ]
 
     @classmethod
     def _assert_finalized_once(cls, emitted, session_log):
         updates = cls._final_update_payloads(emitted)
         assert len(updates) == 1
-        assert updates[0]["shot"]["launch_angle_vertical_source"] == "estimated"
-        assert updates[0]["shot"]["carry_spin_adjusted"] > 0
+        assert updates[0]["shot"]["launch_angle_vertical_source"] is None
+        assert updates[0]["shot"]["carry_spin_adjusted"] is None
         assert len(session_log.shots) == 1
-        assert session_log.shots[0]["launch_angle_vertical_source"] == "estimated"
-        assert session_log.shots[0]["carry_spin_adjusted"] > 0
+        assert session_log.shots[0]["launch_angle_vertical_source"] is None
+        assert session_log.shots[0]["carry_spin_adjusted"] is None
 
     @staticmethod
     def _assert_finalization_coordinator_empty():
@@ -3826,6 +3644,92 @@ class TestOnShotDetected:
     def _wait_for_finalization_coordinator_idle(timeout_s: float = 2.0):
         _wait_for_shot_finalization_idle(timeout_s)
 
+    def _late_iwr_session(self, monkeypatch, enrich):
+        """One fusion shot whose IWR result returns after the first-result timer."""
+        emitted, session_log = self._record_finalization(monkeypatch)
+        background_threads = []
+        simulator_shots = []
+        first_result_published = threading.Event()
+        monitor_shots = []
+
+        class Monitor:
+            @staticmethod
+            def get_session_stats():
+                return summarize_shots(monitor_shots, mode="rolling-buffer")
+
+        def record_emit(event, payload):
+            emitted.append((event, payload))
+            if event == "shot_update":
+                first_result_published.set()
+
+        def start_background_task(target, *args, **kwargs):
+            thread = threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True)
+            background_threads.append(thread)
+            thread.start()
+            return thread
+
+        monkeypatch.setattr(server_module, "monitor", Monitor())
+        monkeypatch.setattr(server_module, "shot_enrichment_queue", self._enrichment_queue())
+        monkeypatch.setattr(server_module, "shot_enrichment_task", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
+        monkeypatch.setattr(server_module, "_SHOT_ENRICHMENT_DEADLINE_S", 0.05)
+        monkeypatch.setattr(server_module.socketio, "emit", record_emit)
+        monkeypatch.setattr(server_module.socketio, "start_background_task", start_background_task)
+        monkeypatch.setattr(server_module, "_enrich_shot_from_optional_hardware", enrich)
+        monkeypatch.setattr(
+            server_module,
+            "_forward_shot_to_simulators",
+            lambda shot: simulator_shots.append(shot.to_dict()),
+        )
+
+        shot = self._shot()
+        monitor_shots.append(shot)
+        return SimpleNamespace(
+            shot=shot,
+            emitted=emitted,
+            session_log=session_log,
+            simulator_shots=simulator_shots,
+            first_result_published=first_result_published,
+            background_threads=background_threads,
+        )
+
+    @staticmethod
+    def _assert_strict_finite_or_null_stats(payload):
+        json.dumps(payload, allow_nan=False)
+        for key, value in payload["stats"].items():
+            assert value is None or not isinstance(value, float) or math.isfinite(value), key
+
+    def _spin_axis_shot(self, *, horizontal_confidence):
+        """A shot with launch, club path and attack resolved, isolating the spin-axis gate."""
+        return Shot(
+            ball_speed_mph=150.0,
+            club_speed_mph=100.0,
+            timestamp=datetime.now(),
+            impact_timestamp=1234.5,
+            club=ClubType.DRIVER,
+            launch_angle_horizontal=3.2,
+            launch_angle_horizontal_source="radar",
+            launch_angle_horizontal_confidence=horizontal_confidence,
+            launch_angle_vertical=14.0,
+            launch_angle_vertical_source="radar",
+            inclinometer={"applied_to": ["camera", "iwr6843"]},
+            club_path_deg=-1.5,
+            club_angle_deg=2.0,
+        )
+
+    def _run_with_no_radar_hardware(self, monkeypatch, shot):
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        monkeypatch.setattr(server_module, "kld7_vertical", None)
+        monkeypatch.setattr(server_module, "kld7_horizontal", None)
+        monkeypatch.setattr(server_module, "monitor", None)
+        monkeypatch.setattr(server_module, "debug_mode", False)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
+        on_shot_detected(shot)
+        self._wait_for_finalization_coordinator_idle()
+
+
+class TestOnShotDetected(OnShotDetectedHelpers):
     def test_enrichment_queue_has_hard_capacity(self):
         assert server_module._SHOT_ENRICHMENT_QUEUE_CAPACITY > 0
         assert (
@@ -3840,7 +3744,7 @@ class TestOnShotDetected:
         emitted = []
         background_threads = []
 
-        class BlockingRuntime(FakeIWRRuntime):
+        class BlockingRuntime:
             @staticmethod
             def process_shot(**_kwargs):
                 dump_started.set()
@@ -3891,6 +3795,153 @@ class TestOnShotDetected:
         assert len(updates) == 1
         assert updates[0]["shot"]["timestamp"] == shot.timestamp.isoformat()
 
+    def test_camera_prefetch_overlaps_iwr_and_reuses_one_archive(self, monkeypatch):
+        """Camera association and one archive load overlap the long TI transfer."""
+        camera_loaded = threading.Event()
+        load_calls = []
+        fused_archives = []
+        archive = {"frames": np.zeros((1, 2, 2), dtype=np.uint8)}
+        capture = SimpleNamespace(
+            trigger_timestamp=100.0,
+            path=Path("camera-001"),
+            metadata={},
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+
+        class CameraRuntime:
+            camera_analysis_eligible = True
+
+            @staticmethod
+            def capture_for_shot(impact_timestamp, timeout_s):
+                assert impact_timestamp == 100.0
+                assert timeout_s == 2.0
+                return capture
+
+        def load_camera(selected):
+            load_calls.append(selected)
+            camera_loaded.set()
+            return archive
+
+        def process_iwr(_shot):
+            assert camera_loaded.wait(1.0), "camera work did not overlap IWR processing"
+            return 7500.0
+
+        monkeypatch.setattr(server_module, "camera_capture_runtime", CameraRuntime())
+        monkeypatch.setattr(server_module, "_load_camera_capture_archive", load_camera)
+        monkeypatch.setattr(server_module, "_process_iwr6843_angle", process_iwr)
+        monkeypatch.setattr(server_module, "_snapshot_inclinometer_for_shot", lambda _shot: None)
+        monkeypatch.setattr(server_module, "_attach_camera_replay", lambda *_args: None)
+        monkeypatch.setattr(
+            server_module,
+            "_fuse_camera_measurements",
+            lambda _shot, selected, prefetched: fused_archives.append((selected, prefetched)),
+        )
+        monkeypatch.setattr(server_module, "kld7_vertical", None)
+        monkeypatch.setattr(server_module, "kld7_horizontal", None)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+
+        result = server_module._enrich_shot_from_optional_hardware(self._shot())
+
+        assert load_calls == [capture]
+        assert fused_archives == [(capture, archive)]
+        assert result.iwr6843_ms == 7500.0
+        assert result.camera_archive_load_ms is not None
+        assert result.camera_analysis_ms is not None
+        assert result.enrichment_ms is not None
+        assert result.clock_domain == "host_monotonic"
+
+    def test_camera_prefetch_failure_does_not_discard_iwr_result(self, monkeypatch):
+        """A camera association failure remains isolated from radar enrichment."""
+        fused = []
+
+        class FailingCameraRuntime:
+            @staticmethod
+            def capture_for_shot(_impact_timestamp, timeout_s):
+                assert timeout_s == 2.0
+                raise OSError("camera save failed")
+
+        def process_iwr(shot):
+            shot.launch_angle_vertical = 18.5
+            shot.launch_angle_vertical_source = "radar"
+            return 25.0
+
+        monkeypatch.setattr(server_module, "camera_capture_runtime", FailingCameraRuntime())
+        monkeypatch.setattr(server_module, "_process_iwr6843_angle", process_iwr)
+        monkeypatch.setattr(server_module, "_snapshot_inclinometer_for_shot", lambda _shot: None)
+        monkeypatch.setattr(server_module, "_attach_camera_replay", lambda *_args: None)
+        monkeypatch.setattr(
+            server_module,
+            "_fuse_camera_measurements",
+            lambda _shot, capture, archive: fused.append((capture, archive)),
+        )
+        monkeypatch.setattr(server_module, "kld7_vertical", None)
+        monkeypatch.setattr(server_module, "kld7_horizontal", None)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "log_session_error", lambda *_args, **_kwargs: None)
+        shot = self._shot()
+
+        result = server_module._enrich_shot_from_optional_hardware(shot)
+
+        assert shot.launch_angle_vertical == 18.5
+        assert shot.launch_angle_vertical_source == "radar"
+        assert result.iwr6843_ms == 25.0
+        assert result.camera_capture_ms is None
+        assert fused == [(None, None)]
+        assert not any(
+            thread.name.startswith("camera-prefetch") and thread.is_alive()
+            for thread in threading.enumerate()
+        )
+
+    def test_prefetch_completion_order_does_not_change_fused_output(self, monkeypatch):
+        """Concurrency changes latency, not the deterministic fusion inputs."""
+        camera_delay_s = [0.0]
+        archive = {"selected": 4.0}
+        capture = SimpleNamespace(
+            trigger_timestamp=100.0,
+            path=Path("camera-001"),
+            metadata={},
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+
+        class CameraRuntime:
+            @staticmethod
+            def capture_for_shot(_impact_timestamp, timeout_s):
+                assert timeout_s == 2.0
+                if camera_delay_s[0]:
+                    threading.Event().wait(camera_delay_s[0])
+                return capture
+
+        def process_iwr(shot):
+            shot.launch_angle_vertical = 16.0
+            shot.launch_angle_vertical_source = "radar"
+            return 10.0
+
+        def fuse(shot, _capture, prefetched):
+            shot.launch_angle_horizontal = prefetched["selected"]
+            shot.launch_angle_horizontal_source = "camera_assisted_experimental"
+
+        monkeypatch.setattr(server_module, "camera_capture_runtime", CameraRuntime())
+        monkeypatch.setattr(server_module, "_load_camera_capture_archive", lambda _capture: archive)
+        monkeypatch.setattr(server_module, "_process_iwr6843_angle", process_iwr)
+        monkeypatch.setattr(server_module, "_snapshot_inclinometer_for_shot", lambda _shot: None)
+        monkeypatch.setattr(server_module, "_attach_camera_replay", lambda *_args: None)
+        monkeypatch.setattr(server_module, "_fuse_camera_measurements", fuse)
+        monkeypatch.setattr(server_module, "kld7_vertical", None)
+        monkeypatch.setattr(server_module, "kld7_horizontal", None)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+
+        fast_camera_shot = self._shot()
+        server_module._enrich_shot_from_optional_hardware(fast_camera_shot)
+        camera_delay_s[0] = 0.03
+        slow_camera_shot = self._shot()
+        server_module._enrich_shot_from_optional_hardware(slow_camera_shot)
+
+        assert slow_camera_shot.to_dict() == fast_camera_shot.to_dict()
+
     def test_deferred_shots_are_fifo_on_one_worker(self, monkeypatch):
         processed = []
         worker_targets = []
@@ -3934,7 +3985,7 @@ class TestOnShotDetected:
         enrichment_queue = self._enrichment_queue()
         monkeypatch.setattr(server_module, "shot_enrichment_queue", enrichment_queue)
         monkeypatch.setattr(server_module, "shot_enrichment_task", None)
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
         monkeypatch.setattr(
             server_module.socketio,
             "start_background_task",
@@ -3957,6 +4008,51 @@ class TestOnShotDetected:
         assert enrichment_calls == [shot.timestamp]
         self._assert_finalized_once(emitted, session_log)
         assert session_log.shots[0]["pipeline_ms"]["camera_analysis"] == 123.5
+
+    def test_a_fusion_unit_labels_smash_a_radial_ratio_from_first_emit_to_session_log(
+        self, monkeypatch
+    ):
+        """Both speeds are OPS radial readings, so smash says so on every emit."""
+        emitted, session_log = self._record_finalization(monkeypatch)
+        worker_targets = []
+        monkeypatch.setattr(server_module, "shot_enrichment_queue", self._enrichment_queue())
+        monkeypatch.setattr(server_module, "shot_enrichment_task", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
+        monkeypatch.setattr(
+            server_module.socketio,
+            "start_background_task",
+            lambda target, *_args, **_kwargs: worker_targets.append(target) or object(),
+        )
+        monkeypatch.setattr(
+            server_module,
+            "_enrich_shot_from_optional_hardware",
+            lambda _shot: server_module._ShotEnrichmentResult(),
+        )
+
+        on_shot_detected(self._shot())
+        worker_targets[0]()
+        self._wait_for_finalization_coordinator_idle()
+
+        payloads = [payload["shot"] for _event, payload in emitted if "shot" in payload]
+        assert [event for event, _payload in emitted][0] == "shot"
+        assert payloads and session_log.shots
+        for shot_data in payloads + session_log.shots:
+            assert shot_data["smash_factor"] == pytest.approx(1.5)
+            assert shot_data["smash_factor_status"] == "radial_ratio"
+
+    def test_an_ops_only_unit_labels_smash_a_radial_ratio_too(self, monkeypatch):
+        """No per-install split (owner decision 1): the OPS-only smash is radial as well."""
+        emitted, session_log = self._record_finalization(monkeypatch)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+
+        on_shot_detected(self._shot())
+        self._wait_for_finalization_coordinator_idle()
+
+        payloads = [payload["shot"] for _event, payload in emitted if "shot" in payload]
+        assert payloads and session_log.shots
+        for shot_data in payloads + session_log.shots:
+            assert shot_data["smash_factor"] == pytest.approx(1.5)
+            assert shot_data["smash_factor_status"] == "radial_ratio"
 
     def test_camera_only_enrichment_uses_provisional_then_final_events(self, monkeypatch):
         emitted = []
@@ -4028,7 +4124,7 @@ class TestOnShotDetected:
         enrichment_queue = self._enrichment_queue()
         monkeypatch.setattr(server_module, "shot_enrichment_queue", enrichment_queue)
         monkeypatch.setattr(server_module, "shot_enrichment_task", None)
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
         monkeypatch.setattr(
             server_module.socketio,
             "start_background_task",
@@ -4102,7 +4198,7 @@ class TestOnShotDetected:
         monkeypatch.setattr(server_module, "shot_enrichment_task", None)
         monkeypatch.setattr(server_module, "_shot_sequence_number", 0, raising=False)
 
-        class BlockingIWRRuntime(FakeIWRRuntime):
+        class BlockingIWRRuntime:
             @staticmethod
             def process_shot(**kwargs):
                 if kwargs["impact_timestamp"] == 100.0:
@@ -4184,20 +4280,21 @@ class TestOnShotDetected:
         assert not overflow_callback.is_alive()
         assert all(not thread.is_alive() for thread in background_threads)
 
+        # shot 4 overflows the queue: it is deferred, not skipped
         expected = [(index, shot.impact_timestamp) for index, shot in enumerate(shots, start=1)]
         initial_shots = [payload["shot"] for event, payload in emitted if event == "shot"]
-        skipped_updates = [
+        status_notices = [
             payload
             for event, payload in emitted
-            if event == "shot_update" and payload.get("enrichment", {}).get("status") == "skipped"
+            if event == "shot_update" and "enrichment" in payload
         ]
         final_shots = [payload["shot"] for payload in self._final_update_payloads(emitted)]
         assert [(row["shot_number"], row["impact_timestamp"]) for row in initial_shots] == expected
-        assert len(skipped_updates) == 1
-        assert skipped_updates[0]["shot"]["shot_number"] == 4
-        assert skipped_updates[0]["pending"] == {}
-        assert skipped_updates[0]["enrichment"] == {
-            "status": "skipped",
+        assert len(status_notices) == 1
+        assert status_notices[0]["shot"]["shot_number"] == 4
+        assert status_notices[0]["pending"] == {"iwr6843": True, "camera": True}
+        assert status_notices[0]["enrichment"] == {
+            "status": "pending",
             "reason": "queue_full",
             "hardware": ["iwr6843", "camera"],
         }
@@ -4208,16 +4305,101 @@ class TestOnShotDetected:
             (row["shot_number"], row["shot_timestamp"])
             for row in session_log.rolling_buffer_captures
         ] == expected
-        expected_enriched = expected[:3]
         assert [
             (row["shot_number"], row["shot_timestamp"]) for row in session_log.iwr6843_captures
-        ] == expected_enriched
+        ] == expected
         assert [
             (row["shot_number"], row["shot_timestamp"]) for row in session_log.camera_captures
-        ] == expected_enriched
-        assert [(row["shot_number"], row["impact_timestamp"]) for row in final_shots] == expected
+        ] == expected
+        first_seen = list(dict.fromkeys(row["shot_number"] for row in final_shots))
+        assert first_seen == [1, 2, 3, 4]
+        assert [row["shot_number"] for row in final_shots].count(4) in (1, 2)
+        assert len(session_log.shot_updates) <= 1
         assert simulator_shots == expected
         self._assert_finalization_coordinator_empty()
+        assert not server_module._shot_awaiting_late_enrichment
+        assert not server_module._deferred_shot_enrichment
+
+    def test_deferred_enrichment_keeps_impact_order_behind_the_backlog(self, monkeypatch):
+        processed = []
+        worker_targets = []
+        monkeypatch.setattr(server_module, "shot_enrichment_queue", self._enrichment_queue())
+        monkeypatch.setattr(server_module, "_deferred_shot_enrichment", deque())
+        monkeypatch.setattr(server_module, "shot_enrichment_task", None)
+        monkeypatch.setattr(
+            server_module,
+            "_finish_shot_detected",
+            lambda shot, **_kwargs: processed.append(shot.impact_timestamp),
+        )
+        monkeypatch.setattr(
+            server_module.socketio,
+            "start_background_task",
+            lambda target, *_args, **_kwargs: worker_targets.append(target) or object(),
+        )
+        shots = [self._shot(second) for second in range(5)]
+
+        def defer(shot):
+            return server_module._defer_shot_enrichment(
+                shot, emit_event="shot_update", initial_ui_ms=None
+            )
+
+        assert [defer(shot) for shot in shots[:3]] == [True, True, False]
+        # an older shot is still deferred, so the newer one waits behind it
+        server_module.shot_enrichment_queue.get_nowait()
+        server_module.shot_enrichment_queue.task_done()
+        processed.append(shots[0].impact_timestamp)
+        assert defer(shots[3]) is False
+        assert defer(shots[4]) is False
+
+        worker_targets[0]()
+
+        assert processed == [shot.impact_timestamp for shot in shots]
+        assert not server_module._deferred_shot_enrichment
+        assert server_module.shot_enrichment_task is None
+
+    def test_deferred_backlog_bound_abandons_enrichment_loudly(self, monkeypatch):
+        emitted, session_log = self._record_finalization(monkeypatch)
+        logged_errors = []
+        lifecycle = []
+        session_log.active_session_uuid = "session-one"
+        session_log.log_shot_pinned = lambda _uuid, shot, pipeline_ms=None: session_log.log_shot(
+            shot, pipeline_ms
+        )
+        session_log.log_shot_enrichment = lambda _uuid, row: lifecycle.append(row) or True
+        monkeypatch.setattr(server_module, "shot_enrichment_queue", self._enrichment_queue())
+        monkeypatch.setattr(server_module, "_deferred_shot_enrichment", deque())
+        monkeypatch.setattr(server_module, "_DEFERRED_ENRICHMENT_CAPACITY", 1)
+        monkeypatch.setattr(server_module, "_SHOT_ENRICHMENT_DEADLINE_S", 0.05)
+        monkeypatch.setattr(server_module, "shot_enrichment_task", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
+        monkeypatch.setattr(
+            server_module.socketio, "start_background_task", lambda *_a, **_k: object()
+        )
+        monkeypatch.setattr(
+            server_module,
+            "log_session_error",
+            lambda message, **kwargs: logged_errors.append((message, kwargs)),
+        )
+
+        for second in range(4):  # 2 queued, 1 deferred, 1 over the hard bound
+            on_shot_detected(self._shot(second))
+        self._wait_for_finalization_coordinator_idle()
+
+        assert [message for message, _kwargs in logged_errors] == ["Shot enrichment abandoned"]
+        assert logged_errors[0][1]["context"]["shot_number"] == 4
+        assert logged_errors[0][1]["context"]["reason"] == "enrichment_backlog_full"
+        notices = [p for e, p in emitted if e == "shot_update" and "enrichment" in p]
+        assert [(p["shot"]["shot_number"], p["enrichment"]["status"]) for p in notices] == [
+            (3, "pending"),
+            (4, "skipped"),
+        ]
+        assert notices[1]["enrichment"]["reason"] == "enrichment_backlog_full"
+        abandoned = [row for row in lifecycle if row["state"] == "enrichment_abandoned"]
+        assert [(row["shot_number"], row["reason"]) for row in abandoned] == [
+            (4, "enrichment_backlog_full")
+        ]
+        assert [row["shot_number"] for row in session_log.shots] == [1, 2, 3, 4]
+        server_module._reset_shot_sequence()
 
     def test_capacity_eviction_never_finalizes_on_ops_callback(self, monkeypatch):
         enrichment_queue = self._enrichment_queue()
@@ -4228,7 +4410,7 @@ class TestOnShotDetected:
 
         monkeypatch.setattr(server_module, "shot_enrichment_queue", enrichment_queue)
         monkeypatch.setattr(server_module, "shot_enrichment_task", None)
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
         monkeypatch.setattr(server_module, "camera_capture_runtime", None)
         monkeypatch.setattr(server_module, "monitor", None)
         monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
@@ -4284,7 +4466,7 @@ class TestOnShotDetected:
 
         monkeypatch.setattr(server_module, "shot_enrichment_queue", enrichment_queue)
         monkeypatch.setattr(server_module, "shot_enrichment_task", None)
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
         monkeypatch.setattr(server_module, "_SHOT_ENRICHMENT_DEADLINE_S", 0.05, raising=False)
         monkeypatch.setattr(server_module, "_SHOT_FINALIZATION_CAPACITY", 4, raising=False)
 
@@ -4364,14 +4546,250 @@ class TestOnShotDetected:
         for thread in background_threads:
             thread.join(timeout=2.0)
 
-        final_shots = [payload["shot"] for payload in self._final_update_payloads(emitted)]
-        assert [row["shot_number"] for row in final_shots] == list(range(1, shot_count + 1))
+        # late results update the same shot: shots 1-11 gain their launch angle,
+        # the rest were abandoned at the backlog bound
+        final_payloads = self._final_update_payloads(emitted)
+        first_results = final_payloads[:shot_count]
+        late_updates = final_payloads[shot_count:]
+        assert [p["shot"]["shot_number"] for p in first_results] == list(range(1, shot_count + 1))
         assert [row["shot_number"] for row in session_log.shots] == list(range(1, shot_count + 1))
-        assert all(row["launch_angle_vertical_source"] == "estimated" for row in final_shots)
-        assert all(row["carry_spin_adjusted"] > 0 for row in final_shots)
-        assert all(shot.launch_angle_vertical_source == "estimated" for shot in shots)
+        assert all(p["shot"]["launch_angle_vertical_source"] is None for p in first_results)
+        assert all(p["shot"]["carry_spin_adjusted"] is None for p in first_results)
+        enriched = server_module._SHOT_AWAITING_LATE_CAPACITY  # active + queued + deferred
+        enriched_numbers = list(range(1, enriched + 1))
+        assert [p["shot"]["shot_number"] for p in late_updates] == enriched_numbers
+        assert all(p["shot"]["launch_angle_vertical"] == 42.0 for p in late_updates)
+        assert [shot.launch_angle_vertical_source for shot in shots[:enriched]] == [
+            "iwr6843"
+        ] * enriched
+        assert all(shot.launch_angle_vertical_source is None for shot in shots[enriched:])
+        assert [row["shot_number"] for row in session_log.shot_updates] == enriched_numbers
+        assert session_log.stats["shots_detected"] == shot_count
         assert simulator_shots == list(range(1, shot_count + 1))
         self._assert_finalization_coordinator_empty()
+        assert not server_module._shot_awaiting_late_enrichment
+
+    def test_late_iwr_result_updates_same_shot_once_without_resending_sims(self, monkeypatch):
+        release_dump = threading.Event()
+
+        def late_iwr(shot):
+            assert release_dump.wait(5.0)
+            shot.launch_angle_vertical = 14.0
+            shot.launch_angle_vertical_confidence = 0.9
+            shot.launch_angle_vertical_source = "radar"
+            return server_module._ShotEnrichmentResult(iwr6843_ms=21000.0)
+
+        run = self._late_iwr_session(monkeypatch, late_iwr)
+        on_shot_detected(run.shot)
+        assert run.first_result_published.wait(2.0), "the timer must publish OPS-only first"
+        release_dump.set()
+        for thread in run.background_threads:
+            thread.join(timeout=2.0)
+
+        assert [event for event, _payload in run.emitted] == ["shot", "shot_update", "shot_update"]
+        initial, first_result, late = (payload for _event, payload in run.emitted)
+        assert first_result["shot"]["launch_angle_vertical"] is None
+        assert late["shot"]["launch_angle_vertical"] == 14.0
+        assert late["shot"]["launch_angle_vertical_source"] == "radar"
+        for key in ("shot_number", "timestamp"):
+            assert late["shot"][key] == first_result["shot"][key] == initial["shot"][key]
+        assert late["stats"]["shot_count"] == 1, "the update must not add a shot to the stats"
+        assert run.shot.launch_angle_vertical == 14.0, "the retained shot carries the update"
+
+        assert len(run.session_log.shots) == 1
+        assert run.session_log.stats["shots_detected"] == 1
+        assert len(run.session_log.shot_updates) == 1
+        update = run.session_log.shot_updates[0]
+        assert update["shot_number"] == 1
+        assert update["launch_angle_vertical"] == 14.0
+        assert update["pipeline_ms"]["iwr6843"] == 21000.0
+        assert update["update"]["first_result_reason"] == "enrichment_deadline"
+        assert update["update"]["simulators"] == "not_resent"
+        assert update["update"]["late_by_ms"] >= 0.0
+
+        assert len(run.simulator_shots) == 1, "simulators can't take an update"
+        assert run.simulator_shots[0]["launch_angle_vertical"] is None
+        self._assert_finalization_coordinator_empty()
+        assert not server_module._shot_awaiting_late_enrichment
+
+    def test_phones_get_a_late_result_as_an_update_to_the_same_shot(self, monkeypatch):
+        """An OPS-only first result is provisional on phones; the late IWR result
+        finishes the same shot (same event_id)."""
+        from openflight.ble.protocol import stable_shot_event_id
+
+        phone_shots = []
+
+        class Phone:
+            def publish_shot(self, shot_data, *, final, enrichment=None):
+                phone_shots.append((dict(shot_data), final, enrichment))
+
+        release_dump = threading.Event()
+
+        def late_iwr(shot):
+            assert release_dump.wait(5.0)
+            shot.launch_angle_vertical = 14.0
+            shot.launch_angle_vertical_confidence = 0.9
+            shot.launch_angle_vertical_source = "radar"
+            return server_module._ShotEnrichmentResult(iwr6843_ms=21000.0)
+
+        run = self._late_iwr_session(monkeypatch, late_iwr)
+        monkeypatch.setattr(server_module, "ble_publisher", Phone())
+        on_shot_detected(run.shot)
+        assert run.first_result_published.wait(2.0), "the timer must publish OPS-only first"
+        release_dump.set()
+        for thread in run.background_threads:
+            thread.join(timeout=2.0)
+
+        assert [(final, enrichment) for _data, final, enrichment in phone_shots] == [
+            (False, {"status": "pending"}),  # the initial OPS shot
+            (False, {"status": "pending"}),  # OPS-only first result: the IWR is still working
+            (True, {"status": "complete"}),  # the late IWR result finishes the same shot
+        ]
+        assert len({stable_shot_event_id(data) for data, _final, _enr in phone_shots}) == 1
+        assert phone_shots[1][0]["launch_angle_vertical"] is None
+        assert phone_shots[2][0]["launch_angle_vertical"] == 14.0
+        self._assert_finalization_coordinator_empty()
+
+    def test_a_shot_with_non_finite_metrics_is_still_emitted_and_logged(self, monkeypatch):
+        """Nothing is dropped. NaN launch and inf spin go out as null."""
+        emitted, session_log = self._record_finalization(monkeypatch)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        shot = self._shot()
+        shot.launch_angle_vertical = math.nan
+        shot.launch_angle_vertical_source = "radar"
+        shot.spin_rpm = math.inf
+        on_shot_detected(shot)
+        _wait_for_shot_finalization_idle()
+
+        assert [event for event, _payload in emitted] == ["shot"]
+        payload = emitted[0][1]
+        json.dumps(payload, allow_nan=False)
+        assert payload["shot"]["ball_speed_mph"] == 150.0
+        # a NaN launch is a missing one: not measured, nothing filled in (decision 1)
+        assert payload["shot"]["launch_angle_vertical"] is None
+        assert payload["shot"]["launch_angle_vertical_source"] is None
+        assert payload["shot"]["spin_rpm"] is None
+        assert payload["shot"]["metrics_not_measured"] == [
+            {"id": "launch_angle_vertical", "reason": "non_finite_value:nan"},
+            {"id": "spin_rpm", "reason": "non_finite_value:inf"},
+        ]
+        assert len(session_log.shots) == 1
+
+    def test_a_nan_shot_in_the_history_never_poisons_later_stats(self, monkeypatch):
+        """One NaN shot in the session, then every later emit is strict JSON."""
+        emitted, _session_log = self._record_finalization(monkeypatch)
+        history = []
+        monkeypatch.setattr(
+            server_module,
+            "monitor",
+            SimpleNamespace(
+                get_session_stats=lambda: summarize_shots(history, mode="rolling-buffer"),
+                get_shots=lambda: list(history),
+            ),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        broken = self._shot(0)
+        broken.ball_speed_mph = math.nan
+        broken.club_speed_mph = math.nan
+        broken.spin_rpm = math.nan
+        history.append(broken)
+        on_shot_detected(broken)
+        _wait_for_shot_finalization_idle()
+        later = self._shot(1)
+        history.append(later)
+        on_shot_detected(later)
+        _wait_for_shot_finalization_idle()
+        server_module._emit_initial_ops_shot(later)
+
+        assert len(emitted) >= 3
+        for _event, payload in emitted:
+            self._assert_strict_finite_or_null_stats(payload)
+        assert emitted[-1][1]["stats"]["avg_ball_speed"] == later.ball_speed_mph
+        session_state = server_module._session_state_payload()
+        self._assert_strict_finite_or_null_stats(session_state)
+
+    def test_non_finite_stats_from_any_monitor_are_nulled_before_emit(self, monkeypatch):
+        """Stats are nulled before emitting, whatever made them."""
+        emitted, _session_log = self._record_finalization(monkeypatch)
+        monkeypatch.setattr(
+            server_module,
+            "monitor",
+            SimpleNamespace(
+                get_session_stats=lambda: {
+                    "shot_count": 1,
+                    "avg_ball_speed": math.nan,
+                    "nested": {"x": math.inf},
+                },
+                get_shots=lambda: [],
+            ),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
+        assert server_module._emit_initial_ops_shot(self._shot()) is True
+        stats = emitted[0][1]["stats"]
+        self._assert_strict_finite_or_null_stats(emitted[0][1])
+        assert stats == {"shot_count": 1, "avg_ball_speed": None, "nested": {"x": None}}
+        assert server_module._session_state_payload()["stats"]["avg_ball_speed"] is None
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "inf", "-inf"])
+    def test_a_non_finite_club_speed_gives_the_same_carry_as_a_missing_one(self, monkeypatch, bad):
+        """No table carry on any install: a NaN club speed changes nothing (decision 1)."""
+        self._record_finalization(monkeypatch)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        broken = self._shot()
+        broken.club_speed_mph = bad
+        on_shot_detected(broken)
+        _wait_for_shot_finalization_idle()
+        missing = self._shot()
+        missing.club_speed_mph = None
+        on_shot_detected(missing)
+        _wait_for_shot_finalization_idle()
+
+        assert broken.carry_spin_adjusted is None and missing.carry_spin_adjusted is None
+        assert broken.carry_status == missing.carry_status == "not_measured"
+
+    def test_initial_ops_emit_of_a_non_finite_shot_still_happens(self, monkeypatch):
+        emitted, _session_log = self._record_finalization(monkeypatch)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", object())
+        shot = self._shot()
+        shot.launch_angle_vertical = math.nan
+        assert server_module._emit_initial_ops_shot(shot) is True
+        assert [event for event, _payload in emitted] == ["shot"]
+        json.dumps(emitted[0][1], allow_nan=False)
+
+    def test_late_enrichment_failure_is_logged_and_ops_shot_stays(self, monkeypatch):
+        release_dump = threading.Event()
+        logged_errors = []
+
+        def failing_iwr(_shot):
+            assert release_dump.wait(5.0)
+            raise RuntimeError("IWR dump failed")
+
+        run = self._late_iwr_session(monkeypatch, failing_iwr)
+        monkeypatch.setattr(
+            server_module,
+            "log_session_error",
+            lambda message, **kwargs: logged_errors.append((message, kwargs)),
+        )
+        on_shot_detected(run.shot)
+        assert run.first_result_published.wait(2.0)
+        release_dump.set()
+        for thread in run.background_threads:
+            thread.join(timeout=2.0)
+
+        assert [message for message, _kwargs in logged_errors] == [
+            "Deferred shot enrichment failed"
+        ]
+        assert len(run.session_log.shots) == 1
+        assert run.session_log.stats["shots_detected"] == 1
+        updates = [payload["shot"] for event, payload in run.emitted if event == "shot_update"]
+        assert all(row["ball_speed_mph"] == 150.0 for row in updates), "the OPS shot stays"
+        assert all(row["shot_number"] == 1 for row in updates)
+        assert [row["update"]["first_result_reason"] for row in run.session_log.shot_updates] == [
+            "enrichment_deadline"
+        ]
+        assert run.session_log.shot_updates[0]["ball_speed_mph"] == 150.0
+        assert len(run.simulator_shots) == 1
+        assert not server_module._shot_awaiting_late_enrichment
 
     def test_kld7_uses_shot_impact_timestamp(self, monkeypatch):
         """K-LD7 selection should be anchored to the OPS243 impact timestamp."""
@@ -4420,8 +4838,8 @@ class TestOnShotDetected:
         assert ("club", 1234.5) in calls
         assert emitted
 
-    def test_implausible_kld7_angle_falls_back_to_estimate(self, monkeypatch):
-        """Radar angles that conflict with club+speed should not override the estimate."""
+    def test_implausible_kld7_angle_is_not_measured(self, monkeypatch):
+        """A radar angle that conflicts with club+speed is refused; nothing stands in."""
 
         class StubTracker:
             orientation = "vertical"
@@ -4452,9 +4870,9 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.angle_source == "estimated"
-        assert shot.launch_angle_vertical == pytest.approx(20.5)
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
+        assert shot.angle_source is None
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_horizontal is None
 
     def test_low_valid_vertical_kld7_angle_beats_high_estimate(self, monkeypatch):
         """A low measured iron launch should not be replaced by a high fallback estimate."""
@@ -4769,7 +5187,7 @@ class TestOnShotDetected:
             == "marginal_accept:estimator_delta_too_large"
         )
 
-    def test_vertical_estimate_preserves_radar_horizontal(self, monkeypatch):
+    def test_a_refused_vertical_keeps_the_radar_horizontal(self, monkeypatch):
         """Vertical fallback should not erase a horizontal radar measurement."""
 
         class StubHorizontalTracker:
@@ -4805,13 +5223,12 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.angle_source == "estimated"
-        assert shot.launch_angle_vertical == pytest.approx(20.5)
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_vertical_source is None
         assert shot.launch_angle_horizontal == pytest.approx(1.5)
-        assert shot.launch_angle_vertical_source == "estimated"
         assert shot.launch_angle_horizontal_source == "radar"
 
-    def test_low_confidence_horizontal_radar_falls_back_to_neutral(self, monkeypatch):
+    def test_low_confidence_horizontal_radar_is_not_measured(self, monkeypatch):
         """Very low-confidence horizontal K-LD7 angles should not overwrite neutral fallback."""
 
         class StubHorizontalTracker:
@@ -4847,9 +5264,8 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
-        assert shot.launch_angle_horizontal_source == "estimated"
-        assert shot.angle_source == "estimated"
+        assert shot.launch_angle_horizontal is None
+        assert shot.launch_angle_horizontal_source is None
 
     def test_low_confidence_horizontal_radar_soft_accepts_near_target_line(self, monkeypatch):
         """Marginal horizontal candidates can win when they stay near centerline."""
@@ -4950,12 +5366,11 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
-        assert shot.launch_angle_horizontal_source == "estimated"
-        assert shot.angle_source == "estimated"
+        assert shot.launch_angle_horizontal is None
+        assert shot.launch_angle_horizontal_source is None
         assert logged_buffers[0]["ball_angle"]["selection_reason"] == "outside_soft_lane"
 
-    def test_weak_near_limit_horizontal_radar_falls_back_to_neutral(self, monkeypatch):
+    def test_weak_near_limit_horizontal_radar_is_not_measured(self, monkeypatch):
         """Near-wall horizontal readings need stronger evidence than centerline readings."""
 
         class StubHorizontalTracker:
@@ -5002,12 +5417,12 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
-        assert shot.launch_angle_horizontal_source == "estimated"
+        assert shot.launch_angle_horizontal is None
+        assert shot.launch_angle_horizontal_source is None
         assert logged_buffers[0]["ball_angle"]["selection_reason"] == "weak_near_limit"
 
-    def test_vertical_radar_gets_neutral_horizontal_fallback(self, monkeypatch):
-        """A good vertical radar angle should still emit a horizontal value."""
+    def test_vertical_radar_gets_no_filled_in_horizontal(self, monkeypatch):
+        """A good vertical radar angle stands alone: no 0 deg horizontal (decision 1)."""
 
         class StubVerticalTracker:
             orientation = "vertical"
@@ -5045,12 +5460,12 @@ class TestOnShotDetected:
 
         assert shot.angle_source == "radar"
         assert shot.launch_angle_vertical == pytest.approx(18.7)
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
+        assert shot.launch_angle_horizontal is None
         assert shot.launch_angle_vertical_source == "radar"
-        assert shot.launch_angle_horizontal_source == "estimated"
+        assert shot.launch_angle_horizontal_source is None
 
-    def test_mock_shot_missing_angles_gets_fallback_values(self, monkeypatch):
-        """Even malformed/manual mock shots should emit user-facing angles."""
+    def test_mock_shot_missing_angles_gets_no_filled_in_values(self, monkeypatch):
+        """A malformed/manual mock shot's missing angles stay missing (decision 1)."""
         monkeypatch.setattr(server_module, "monitor", None)
         monkeypatch.setattr(server_module, "debug_mode", False)
         monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
@@ -5066,9 +5481,9 @@ class TestOnShotDetected:
         on_shot_detected(shot)
         self._wait_for_finalization_coordinator_idle()
 
-        assert shot.angle_source == "estimated"
-        assert shot.launch_angle_vertical == pytest.approx(20.5)
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
+        assert shot.angle_source is None
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_horizontal is None
 
     def test_ble_publish_survives_websocket_failure(self, monkeypatch):
         """A broken web client must not suppress the independent BLE transport."""
@@ -5240,50 +5655,7 @@ class TestOnShotDetected:
 
         assert shot.angle_source == "radar"
         assert shot.launch_angle_vertical == pytest.approx(18.7)
-        assert shot.launch_angle_horizontal == pytest.approx(0.0)
-
-    def _spin_axis_shot(self, *, horizontal_confidence):
-        """A shot with launch angle and club path already resolved, isolating
-        the spin-axis gate itself rather than whatever radar path fed it."""
-        return Shot(
-            ball_speed_mph=150.0,
-            club_speed_mph=100.0,
-            timestamp=datetime.now(),
-            impact_timestamp=1234.5,
-            club=ClubType.DRIVER,
-            launch_angle_horizontal=3.2,
-            launch_angle_horizontal_confidence=horizontal_confidence,
-            club_path_deg=-1.5,
-        )
-
-    def _run_with_no_radar_hardware(self, monkeypatch, shot):
-        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
-        monkeypatch.setattr(server_module, "kld7_vertical", None)
-        monkeypatch.setattr(server_module, "kld7_horizontal", None)
-        monkeypatch.setattr(server_module, "monitor", None)
-        monkeypatch.setattr(server_module, "debug_mode", False)
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
-        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
-        on_shot_detected(shot)
-        self._wait_for_finalization_coordinator_idle()
-
-    def test_spin_axis_emitted_when_horizontal_confidence_clears_gate(self, monkeypatch):
-        shot = self._spin_axis_shot(horizontal_confidence=server_module.SPIN_AXIS_MIN_CONFIDENCE)
-
-        self._run_with_no_radar_hardware(monkeypatch, shot)
-
-        assert shot.spin_axis_deg == pytest.approx(3.2 - (-1.5))
-
-    def test_spin_axis_withheld_when_horizontal_confidence_below_gate(self, monkeypatch):
-        """Regression guard: spin axis must not appear the moment club path
-        is non-null -- only once the horizontal leg is trustworthy enough."""
-        shot = self._spin_axis_shot(
-            horizontal_confidence=server_module.SPIN_AXIS_MIN_CONFIDENCE - 0.01
-        )
-
-        self._run_with_no_radar_hardware(monkeypatch, shot)
-
-        assert shot.spin_axis_deg is None
+        assert shot.launch_angle_horizontal is None
 
 
 class TestBallisticsConfiguration:
@@ -5305,209 +5677,6 @@ class TestBallisticsConfiguration:
 
     def test_runtime_default_enables_ballistics(self):
         assert server_module.ballistics_enabled is True
-
-
-class TestIWR6843CalibrationPath:
-    """The kiosk loads this board's measured calibration without being told;
-    --iwr6843-cal overrides it; the reference is the fallback."""
-
-    @staticmethod
-    def _args(cal=None):
-        return argparse.Namespace(iwr6843_cal=cal)
-
-    def test_the_reference_until_the_board_is_measured(self, monkeypatch, tmp_path):
-        from openflight.iwr6843 import calibration as cal_module
-
-        monkeypatch.setattr(cal_module, "BOARD_CAL_PATH", tmp_path / "missing.json")
-        assert server_module._iwr6843_calibration_path(self._args()) == cal_module.DEFAULT_CAL_PATH
-
-    def test_the_measured_board_calibration_by_default(self, monkeypatch, tmp_path):
-        from openflight.iwr6843 import calibration as cal_module
-
-        board = tmp_path / "iwr6843_calibration.json"
-        board.write_text("{}", encoding="utf-8")
-        monkeypatch.setattr(cal_module, "BOARD_CAL_PATH", board)
-        assert server_module._iwr6843_calibration_path(self._args()) == str(board)
-
-    def test_an_explicit_calibration_wins(self, monkeypatch, tmp_path):
-        from openflight.iwr6843 import calibration as cal_module
-
-        board = tmp_path / "iwr6843_calibration.json"
-        board.write_text("{}", encoding="utf-8")
-        monkeypatch.setattr(cal_module, "BOARD_CAL_PATH", board)
-        assert server_module._iwr6843_calibration_path(self._args("mine.json")) == "mine.json"
-
-    def test_main_passes_the_resolved_path_to_the_radar(self):
-        source = inspect.getsource(server_module.main)
-        assert "calibration_path=_iwr6843_calibration_path(args)" in source
-
-
-class TestIWR6843TeeBandArgument:
-    """--iwr6843-tee-band-bins sets the firmware's tee band; 6 bins by default, 0 turns it off."""
-
-    def test_cli_default_is_six_bins(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_tee_band_argument(parser)
-
-        assert parser.parse_args([]).iwr6843_tee_band_bins == 6.0
-
-    def test_cli_zero_turns_it_off(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_tee_band_argument(parser)
-
-        assert parser.parse_args(["--iwr6843-tee-band-bins", "0"]).iwr6843_tee_band_bins == 0.0
-
-    def test_cli_accepts_a_fractional_width(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_tee_band_argument(parser)
-
-        assert parser.parse_args(["--iwr6843-tee-band-bins", "6.5"]).iwr6843_tee_band_bins == 6.5
-
-    def test_help_says_the_value_is_a_width_placed_automatically(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_tee_band_argument(parser)
-        action = next(a for a in parser._actions if a.dest == "iwr6843_tee_band_bins")
-
-        assert "width" in action.help.lower()
-        assert "half width" not in action.help.lower()
-        assert "noisiest" in action.help
-
-    @pytest.mark.parametrize("value", ["-1", "64.5", "nan"])
-    def test_out_of_range_band_is_a_usage_error(self, monkeypatch, capsys, value):
-        monkeypatch.setattr(
-            sys, "argv", ["openflight-server", "--iwr6843", "--iwr6843-tee-band-bins", value]
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        # code 2: argparse's parser.error(), not the later hardware-init exit.
-        assert exc_info.value.code == 2
-        assert "--iwr6843-tee-band-bins must be 0..64" in capsys.readouterr().err
-
-
-class TestIWR6843BallSnrArgument:
-    """--iwr6843-ball-snr sets the ball tracker's snr apart from the trigger's."""
-
-    def test_cli_default_leaves_the_firmware_default(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_ball_snr_argument(parser)
-
-        assert parser.parse_args([]).iwr6843_ball_snr is None
-
-    def test_cli_accepts_a_value(self):
-        parser = argparse.ArgumentParser()
-        server_module._add_iwr6843_ball_snr_argument(parser)
-
-        assert parser.parse_args(["--iwr6843-ball-snr", "4.5"]).iwr6843_ball_snr == 4.5
-
-    @pytest.mark.parametrize("value", ["0", "0.5", "-1", "nan", "inf"])
-    def test_ball_snr_under_the_floor_is_a_usage_error(self, monkeypatch, capsys, value):
-        monkeypatch.setattr(
-            sys, "argv", ["openflight-server", "--iwr6843", "--iwr6843-ball-snr", value]
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        assert exc_info.value.code == 2
-        assert "--iwr6843-ball-snr must be" in capsys.readouterr().err
-
-
-class TestIWR6843TeeMinimum:
-    """--iwr6843-tee-m is refused under 1.4 m. Closer than that the watch region
-    starts under a metre from the radar, where the golfer's hands and body
-    stand and a desk test fires the self-trigger."""
-
-    @pytest.mark.parametrize("value", ["1.399", "1.372", "0.8", "0", "-1", "nan"])
-    def test_tee_under_the_minimum_is_a_usage_error(self, monkeypatch, capsys, value):
-        monkeypatch.setattr(
-            sys, "argv", ["openflight-server", "--iwr6843", "--iwr6843-tee-m", value]
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        # code 2: argparse's parser.error(), not the later hardware-init exit.
-        assert exc_info.value.code == 2
-        assert "--iwr6843-tee-m must be at least 1.4 m" in capsys.readouterr().err
-
-    @pytest.mark.parametrize("value", ["1.4", "1.575", "3.0"])
-    def test_tee_at_or_over_the_minimum_reaches_init(self, monkeypatch, value):
-        captured = {}
-
-        def fake_init(**kwargs):
-            captured.update(kwargs)
-            raise SystemExit(99)
-
-        monkeypatch.setattr(server_module, "init_iwr6843", fake_init)
-        monkeypatch.setattr(
-            sys, "argv", ["openflight-server", "--iwr6843", "--iwr6843-tee-m", value]
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        assert exc_info.value.code == 99
-        assert captured["tee_range_m"] == float(value)
-
-    def test_the_default_tee_clears_the_minimum(self):
-        from openflight.iwr6843.calibration import DEFAULT_TEE_RANGE_M, MIN_TEE_RANGE_M
-
-        assert MIN_TEE_RANGE_M == 1.4
-        assert DEFAULT_TEE_RANGE_M >= MIN_TEE_RANGE_M
-
-    @pytest.mark.parametrize("value", ["0", "-1"])
-    def test_net_must_still_be_positive(self, monkeypatch, capsys, value):
-        monkeypatch.setattr(
-            sys, "argv", ["openflight-server", "--iwr6843", "--iwr6843-net-m", value]
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        assert exc_info.value.code == 2
-        assert "--iwr6843-net-m must be positive" in capsys.readouterr().err
-
-    def test_help_names_the_minimum(self, monkeypatch, capsys):
-        monkeypatch.setattr(sys, "argv", ["openflight-server", "--help"])
-
-        with pytest.raises(SystemExit):
-            server_module.main()
-
-        help_text = " ".join(capsys.readouterr().out.split())
-        assert "minimum: 1.4" in help_text
-
-
-class TestIWR6843BallDetectorDefault:
-    """The ball detector's setup poll is a serial job; while it runs the monitor
-    drops sound-trigger edges, so a once-a-second poll starves the sound path.
-    The detector cannot see a ball under the golfer anyway: off unless asked."""
-
-    class _StopAtInit(Exception):
-        pass
-
-    def _init_kwargs(self, monkeypatch, argv):
-        captured = {}
-
-        def fake_init(**kwargs):
-            captured.update(kwargs)
-            raise self._StopAtInit
-
-        monkeypatch.setattr(server_module, "init_iwr6843", fake_init)
-        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
-        with pytest.raises(self._StopAtInit):
-            server_module.main()
-        return captured
-
-    def test_cli_default_is_off(self, monkeypatch):
-        assert self._init_kwargs(monkeypatch, ["--iwr6843"])["ball_detector"] == "off"
-
-    @pytest.mark.parametrize("mode", ["on", "follow"])
-    def test_cli_still_turns_it_on_when_asked(self, monkeypatch, mode):
-        kwargs = self._init_kwargs(monkeypatch, ["--iwr6843", "--iwr6843-ball-detector", mode])
-
-        assert kwargs["ball_detector"] == mode
 
 
 class TestBatteryConfiguration:
@@ -5533,6 +5702,162 @@ class TestBatteryConfiguration:
             parser.parse_args(["--battery", "unknown"])
 
 
+class TestIwrTeeRangeConfiguration:
+    """Range-dependent IWR output must never inherit a guessed placement."""
+
+    @staticmethod
+    def _run_main_until_iwr_init(monkeypatch, tmp_path, extra_argv):
+        class StopAfterIwrInit(Exception):
+            pass
+
+        received = {}
+
+        def fake_init_iwr6843(**kwargs):
+            received.update(kwargs)
+            raise StopAfterIwrInit
+
+        monkeypatch.setattr(server_module, "init_iwr6843", fake_init_iwr6843)
+        monkeypatch.setattr(server_module, "init_session_logger", lambda **kwargs: None)
+        monkeypatch.setattr(server_module, "ball_speed_correction_enabled", None)
+        monkeypatch.setattr(server_module, "profile_store", None)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "openflight-server",
+                "--iwr6843",
+                "--rig-geometry",
+                "config/enclosure_v3_rig_geometry.json",
+                "--no-logging",
+                "--profiles-path",
+                str(tmp_path / "profiles.json"),
+                *extra_argv,
+            ],
+        )
+
+        with pytest.raises(StopAfterIwrInit):
+            server_module.main()
+
+        return received
+
+    def test_production_launch_without_a_setup_stays_unresolved(self, monkeypatch, tmp_path):
+        received = self._run_main_until_iwr_init(monkeypatch, tmp_path, [])
+
+        # no fixed tee and no prior: the setup record's ball range, when set, is the prior
+        assert received["tee_range_m"] is None
+        assert received.get("range_prior") is None
+        assert received["net_range_m"] == server_module.DEFAULT_NET_RANGE_M
+        assert "azimuth_offset_deg" not in received
+        assert server_module.ball_speed_correction_enabled is True
+
+    def test_the_kiosk_saves_every_raw_dump_by_default(self, monkeypatch, tmp_path):
+        # offline timing of a shot needs its raw .l3dump; no --debug or cloud opt-in
+        monkeypatch.setattr(server_module, "_cloud_raw_uploads_enabled", lambda: False)
+
+        received = self._run_main_until_iwr_init(monkeypatch, tmp_path, [])
+
+        assert received["save_dumps"] is True
+
+    def test_raw_dumps_can_be_switched_off(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "_cloud_raw_uploads_enabled", lambda: False)
+
+        received = self._run_main_until_iwr_init(monkeypatch, tmp_path, ["--no-iwr6843-save-dumps"])
+
+        assert received["save_dumps"] is False
+
+    @pytest.mark.parametrize(
+        ("profile", "message"),
+        [
+            ({"qualified": False}, "not qualified"),
+            ({"exposure_ceiling_us": 400}, "exceed the qualified armed profile ceiling"),
+        ],
+    )
+    def test_armed_profile_is_checked_before_capture_starts(
+        self, monkeypatch, tmp_path, capsys, profile, message
+    ):
+        path = tmp_path / "armed.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": "openflight.camera.armed_exposure_profile.v1",
+                    "qualified": True,
+                    "exposure_ceiling_us": 2000,
+                    "gain_ceiling": 12.0,
+                    **profile,
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "openflight-server",
+                "--camera-capture",
+                "--rig-geometry",
+                "config/enclosure_v3_rig_geometry.json",
+                "--camera-capture-exposure-us",
+                "1250",
+                "--camera-armed-profile",
+                str(path),
+            ],
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            server_module.main()
+
+        assert exc_info.value.code == 2
+        assert message in capsys.readouterr().err
+
+    def test_init_iwr6843_records_unresolved_tee_range(self, monkeypatch, tmp_path):
+        class FakeCaptureMonitor:
+            def __init__(self, **kwargs):
+                self.port = "/dev/ttyUSB0"
+
+            def start(self, *, armed=True):
+                return None
+
+            def stop(self):
+                return None
+
+        monkeypatch.setattr(Calibration, "load", lambda _path: Calibration.identity())
+        monkeypatch.setattr(
+            "openflight.iwr6843.monitor.IWR6843CaptureMonitor",
+            FakeCaptureMonitor,
+        )
+        monkeypatch.setattr(
+            "openflight.iwr6843.monitor.tx_order_from_config",
+            lambda _path: "normal",
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
+
+        assert server_module.init_iwr6843(
+            port="/dev/ttyUSB0",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
+            output_dir=tmp_path,
+            trigger_pin=17,
+            tee_range_m=None,
+            net_range_m=4.6,
+            tx_order="auto",
+            capture_timeout_s=12.0,
+            tilt_deg=10.0,
+            radar_height_m=0.051,
+        )
+
+        runtime = server_module.iwr6843_runtime
+        assert runtime.calibration.tee_range_m is None
+        assert server_module.iwr6843_runtime_config["tee_range_status"] == "per_shot_without_prior"
+        assert server_module.iwr6843_runtime_config["tee_slant_range_m"] is None
+        snapshot = runtime.replay_config_snapshot()
+        assert snapshot["tee_range_status"] == "unresolved"
+        assert snapshot["calibration"]["effective"]["tee_slant_range_m"] is None
+
+
 def test_kld7_device_symlinks_supply_stable_defaults(tmp_path):
     (tmp_path / "kld7_vertical").touch()
     (tmp_path / "kld7_horizontal").touch()
@@ -5550,119 +5875,8 @@ def test_kld7_device_symlinks_supply_stable_defaults(tmp_path):
     assert args.kld7_horizontal_port == str(tmp_path / "kld7_horizontal")
 
 
-class TestCarryComputation:
-    """Tests for the ballistic carry path in on_shot_detected."""
-
-    def _patch_environment(self, monkeypatch):
-        monkeypatch.setattr(server_module, "kld7_vertical", None)
-        monkeypatch.setattr(server_module, "kld7_horizontal", None)
-        monkeypatch.setattr(server_module, "monitor", None)
-        monkeypatch.setattr(server_module, "debug_mode", False)
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
-        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
-
-    def test_carry_uses_ballistic_simulator_when_launch_angle_present(self, monkeypatch):
-        """A shot with a vertical launch angle should get carry from the physics sim."""
-        self._patch_environment(monkeypatch)
-        monkeypatch.setattr(server_module, "ballistics_enabled", True)
-
-        captured = {}
-
-        from openflight import ballistics as ballistics_module
-
-        real_simulate = ballistics_module.simulate
-
-        def spying_simulate(conditions, *args, **kwargs):
-            captured["conditions"] = conditions
-            return real_simulate(conditions, *args, **kwargs)
-
-        monkeypatch.setattr(server_module, "simulate", spying_simulate)
-
-        shot = Shot(
-            ball_speed_mph=165.0,
-            club_speed_mph=112.0,
-            timestamp=datetime.now(),
-            club=ClubType.DRIVER,
-            launch_angle_vertical=11.0,
-            launch_angle_confidence=0.8,
-            spin_rpm=2700,
-            spin_confidence=0.85,
-            angle_source="radar",
-        )
-
-        on_shot_detected(shot)
-        _wait_for_shot_finalization_idle()
-
-        assert "conditions" in captured, "simulate() should have been called"
-        assert captured["conditions"].spin_source == "measured"
-        assert shot.carry_spin_adjusted is not None
-        assert 250 < shot.carry_spin_adjusted < 300
-
-    def test_carry_falls_back_to_table_when_resolve_returns_none(self, monkeypatch):
-        """When resolve_launch returns None, the table path should compute carry."""
-        self._patch_environment(monkeypatch)
-
-        monkeypatch.setattr(server_module, "resolve_launch", lambda shot: None)
-
-        def fail_simulate(*args, **kwargs):
-            raise AssertionError("simulate() must not be called when resolve_launch is None")
-
-        monkeypatch.setattr(server_module, "simulate", fail_simulate)
-
-        shot = Shot(
-            ball_speed_mph=150.0,
-            club_speed_mph=105.0,
-            timestamp=datetime.now(),
-            club=ClubType.DRIVER,
-            launch_angle_vertical=12.0,
-            spin_rpm=2700,
-            spin_confidence=0.85,
-            angle_source="radar",
-        )
-
-        on_shot_detected(shot)
-        _wait_for_shot_finalization_idle()
-
-        assert shot.carry_spin_adjusted is not None
-        assert shot.carry_spin_adjusted > 0
-
-    def test_carry_skips_ballistic_when_ballistics_disabled(self, monkeypatch):
-        """When ballistics_enabled is False, the simulator must not run even
-        if a valid launch angle is present — carry falls through to the
-        table estimator. Operators can request this with `--no-ballistics`."""
-        self._patch_environment(monkeypatch)
-        monkeypatch.setattr(server_module, "ballistics_enabled", False)
-
-        def fail_resolve(*args, **kwargs):
-            raise AssertionError("resolve_launch must not run when ballistics disabled")
-
-        def fail_simulate(*args, **kwargs):
-            raise AssertionError("simulate() must not run when ballistics disabled")
-
-        monkeypatch.setattr(server_module, "resolve_launch", fail_resolve)
-        monkeypatch.setattr(server_module, "simulate", fail_simulate)
-
-        shot = Shot(
-            ball_speed_mph=165.0,
-            club_speed_mph=112.0,
-            timestamp=datetime.now(),
-            club=ClubType.DRIVER,
-            launch_angle_vertical=11.0,
-            launch_angle_confidence=0.8,
-            spin_rpm=2700,
-            spin_confidence=0.85,
-            angle_source="radar",
-        )
-
-        on_shot_detected(shot)
-        _wait_for_shot_finalization_idle()
-
-        assert shot.carry_spin_adjusted is not None
-        assert shot.carry_spin_adjusted > 0
-
-
-class TestApplyCalculatedSpin:
-    """Tests for the --calculated-spin shot rewrite."""
+class TestNoFormulaSpin:
+    """No formula spin stands in for the OPS reading (owner decision, 25 Oct 2026)."""
 
     def _shot(self, la=18.0, la_source="radar", ball_speed=115.0, spin=6800.0):
         return Shot(
@@ -5676,36 +5890,24 @@ class TestApplyCalculatedSpin:
             spin_rejection_reason="SNR too low",
         )
 
-    def test_rewrites_spin_when_launch_angle_measured(self):
+    def test_a_weak_ops_spin_stays_the_ops_reading_labelled_experimental(self):
         shot = self._shot()
-        assert server_module._apply_calculated_spin(shot) is True
-        # 170 * 115 * sin(18deg)^1.2 ~= 4800 rpm
-        assert 4500 < shot.spin_rpm < 5100
-        assert shot.spin_rpm_measured == 6800.0
-        assert shot.spin_source == "calculated"
-        assert shot.spin_confidence == pytest.approx(0.7)
-        assert shot.spin_rejection_reason is None
-
-    def test_untouched_when_launch_angle_estimated(self):
-        shot = self._shot(la_source="estimated")
-        assert server_module._apply_calculated_spin(shot) is False
+        server_module._resolve_spin(shot)
         assert shot.spin_rpm == 6800.0
         assert shot.spin_source is None
+        spin = shot.input_sources["spin"]
+        assert spin["route"] == "ops_below_floor" and spin["label"] == "experimental"
+        assert [entry["route"] for entry in spin["tried"]] == ["ops", "collision"]
 
-    def test_untouched_when_no_launch_angle(self):
-        shot = self._shot(la=None)
-        assert server_module._apply_calculated_spin(shot) is False
-        assert shot.spin_rpm == 6800.0
+    def test_the_formula_rewrite_and_its_switch_are_gone(self):
+        assert not hasattr(server_module, "_apply_calculated_spin")
+        assert not hasattr(server_module, "calculated_spin_enabled")
+        assert not hasattr(server_module, "calculated_spin_rpm")
 
-    def test_untouched_when_launch_angle_outside_model_range(self):
-        shot = self._shot(la=1.0)
-        assert server_module._apply_calculated_spin(shot) is False
-        assert shot.spin_rpm == 6800.0
-
-    def test_camera_launch_angle_accepted(self):
-        shot = self._shot(la_source="camera")
-        assert server_module._apply_calculated_spin(shot) is True
-        assert shot.spin_source == "calculated"
+    def test_the_old_flag_still_parses_and_changes_nothing(self):
+        parser = server_module.build_parser()
+        assert parser.parse_args(["--calculated-spin"]).calculated_spin is True
+        assert "--calculated-spin" not in parser.format_help()
 
 
 class TestVerticalGateBypass:
@@ -5806,9 +6008,592 @@ class TestOpsBaudValidation:
         assert "230400" in err and "9600" in err
 
 
-class TestHardwareTriggerPlumbing:
-    """Server-side forwarding and validation for the opt-in trigger mode."""
+class TestNativeHardwareTriggerPlumbing:
+    @staticmethod
+    def _stub_main_runtime(monkeypatch, captured):
+        monkeypatch.setattr(
+            server_module, "start_monitor", lambda **kwargs: captured.update(kwargs)
+        )
+        monkeypatch.setattr(server_module, "load_sim_config", lambda: [])
+        monkeypatch.setattr(server_module, "build_connectors", lambda *args, **kwargs: [])
+        monkeypatch.setattr(server_module, "init_session_logger", lambda **kwargs: None)
+        monkeypatch.setattr(server_module, "_cleanup_hardware_for_shutdown", lambda: None)
+        monkeypatch.setattr(server_module.socketio, "run", lambda *args, **kwargs: None)
 
+    def test_cli_forwards_hardware_trigger_settings(self, monkeypatch):
+        captured = {}
+        self._stub_main_runtime(monkeypatch, captured)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "openflight-server",
+                "--mock",
+                "--no-logging",
+                "--trigger",
+                "hardware",
+                "--trigger-speed",
+                "31",
+                "--trigger-magnitude",
+                "52",
+                "--pre-trigger-segments",
+                "20",
+            ],
+        )
+
+        server_module.main()
+
+        assert captured["trigger_type"] == "hardware"
+        assert captured["sample_rate_ksps"] == 30
+        assert captured["trigger_kwargs"] == {
+            "trigger_threshold_mph": 31.0,
+            "trigger_magnitude": 52,
+            "pre_trigger_segments": 20,
+        }
+
+    def test_cli_preserves_sound_trigger_defaults(self, monkeypatch):
+        captured = {}
+        self._stub_main_runtime(monkeypatch, captured)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "openflight-server",
+                "--mock",
+                "--no-logging",
+                "--trigger",
+                "sound",
+                "--sound-pre-trigger",
+                "18",
+            ],
+        )
+
+        server_module.main()
+
+        assert captured["trigger_type"] == "sound"
+        assert captured["trigger_kwargs"] == {
+            "pre_trigger_segments": 18,
+            "sync_current_capture": False,
+        }
+
+    @pytest.mark.parametrize("auxiliary", ["--iwr6843", "--camera-capture"])
+    def test_cli_rejects_hardware_mode_with_unsynchronized_aux_capture(
+        self, monkeypatch, capsys, auxiliary
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["openflight-server", "--trigger", "hardware", auxiliary],
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            server_module.main()
+
+        assert exc_info.value.code == 2
+        error = capsys.readouterr().err
+        assert "OPS-only" in error
+        assert "no qualified low-latency trigger edge" in error
+
+    def test_start_monitor_records_hardware_trigger_provenance(self, monkeypatch):
+        captured = {}
+        session = {}
+
+        class FakeMonitor:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+                self.radar = SimpleNamespace(
+                    _internal_trigger_firmware_version="1.3.2",
+                    baud=230400,
+                )
+                self.trigger = SimpleNamespace(
+                    trigger_threshold_mph=kwargs["trigger_threshold_mph"],
+                    trigger_magnitude=kwargs["trigger_magnitude"],
+                    pre_trigger_segments=kwargs["pre_trigger_segments"],
+                )
+
+            def connect(self):
+                captured["connected"] = True
+
+            def get_radar_info(self):
+                raise AssertionError("armed hardware mode must not query radar info")
+
+            def start(self, **kwargs):
+                captured["started"] = kwargs
+
+            def stop(self):
+                pass
+
+            def disconnect(self):
+                pass
+
+        class FakeLogger:
+            def start_session(self, **kwargs):
+                session.update(kwargs)
+
+            def log_connection(self, **kwargs):
+                pass
+
+            def end_session(self):
+                pass
+
+        monkeypatch.setattr("openflight.rolling_buffer.RollingBufferMonitor", FakeMonitor)
+        monkeypatch.setattr(server_module, "monitor", None)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: FakeLogger())
+
+        server_module.start_monitor(
+            port="/dev/ops",
+            trigger_type="hardware",
+            sample_rate_ksps=30,
+            trigger_kwargs={
+                "trigger_threshold_mph": 25.0,
+                "trigger_magnitude": 40,
+                "pre_trigger_segments": 6,
+            },
+        )
+
+        assert captured["connected"] is True
+        assert captured["trigger_type"] == "hardware"
+        assert session["trigger_type"] == "hardware"
+        assert session["config"]["ops_internal_trigger"] == {
+            "mode": "hardware",
+            "sensor": "OPS243-A",
+            "firmware_version": "1.3.2",
+            "trigger_threshold_mph": 25.0,
+            "trigger_magnitude": 40,
+            "pre_trigger_segments": 6,
+            "sample_rate_ksps": 30,
+            "aux_trigger_fanout": "unavailable_no_qualified_trigger_edge",
+        }
+
+    def test_start_monitor_rejects_non_30_ksps_hardware_mode(self, monkeypatch):
+        monkeypatch.setattr(server_module, "monitor", None)
+        with pytest.raises(ValueError, match="30 ksps"):
+            server_module.start_monitor(trigger_type="hardware", sample_rate_ksps=25)
+
+
+def test_live_speed_candidate_matches_shared_replay_without_changing_canonical(monkeypatch):
+    monkeypatch.setattr(server_module, "ball_speed_correction_enabled", True)
+    monkeypatch.setattr(server_module, "ball_speed_correction_distance_ft", 5.0)
+    monkeypatch.setattr(server_module, "ball_speed_correction_ball_above_radar_ft", -1 / 3)
+    shot = Shot(
+        ball_speed_mph=108.0,
+        timestamp=datetime.now(),
+        launch_angle_vertical=19.0,
+        launch_angle_vertical_source="radar",
+    )
+    expected = evaluate_experimental_total_speed(
+        108.0,
+        19.0,
+        "radar",
+        5.0,
+        -1 / 3,
+        geometry_source="iwr_or_kld7_proxy",
+    )
+
+    server_module._attach_ball_speed_contract(shot)
+
+    assert shot.ball_speed_mph == 108.0
+    assert shot.ball_speed_contract == "radial"
+    assert shot.ball_speed_raw_mph == 108.0
+    assert shot.experimental_ball_speed_total == expected
+    assert shot.experimental_ball_speed_total["status"] == "withheld"
+    assert "OPS-relative" in shot.experimental_ball_speed_total["reason"]
+
+
+def test_ops_speed_geometry_comes_from_the_rig_ops_offsets(monkeypatch):
+    """With a rig, the cosine candidate uses the OPS's own position."""
+    from openflight.rig_geometry import RigGeometry
+
+    rig = RigGeometry.from_json("config/enclosure_v3_rig_geometry.json")
+    monkeypatch.setattr(server_module, "rig_geometry", rig)
+    radar_height = rig.enclosure_setup().radar_height_m
+    calibration = SimpleNamespace(
+        tee_range_m=1.30, tee_ball_height_m=0.02135, radar_height_m=radar_height
+    )
+
+    distance_ft, above_ft, lateral_ft, source = server_module._ops_speed_correction_geometry(
+        calibration
+    )
+
+    assert source == "ops_rig_offsets"
+    assert lateral_ft == pytest.approx(0.085 * 3.28084)
+    # the OPS is 46 mm up whichever point the IWR's ranges start from
+    assert above_ft == pytest.approx((0.02135 - 0.046) * 3.28084)
+    ball_forward = math.sqrt(1.30**2 - (0.02135 - radar_height) ** 2 - 0.001858**2)
+    assert distance_ft == pytest.approx((ball_forward - 0.003684) * 3.28084, abs=1e-4)
+
+
+def test_ops_speed_geometry_takes_the_calibration_s_side_offset(monkeypatch):
+    """The shot's IWR calibration carries its ball's side offset (its own ball point, else
+    the setup's); the OPS sees the ball there, not straight ahead (audit A5)."""
+    from openflight.rig_geometry import RigGeometry
+
+    rig = RigGeometry.from_json("config/enclosure_v3_rig_geometry.json")
+    monkeypatch.setattr(server_module, "rig_geometry", rig)
+    radar_height = rig.enclosure_setup().radar_height_m
+    calibration = SimpleNamespace(
+        tee_range_m=2.0,
+        tee_ball_height_m=0.02135,
+        radar_height_m=radar_height,
+        lateral_tee_offset_m=0.154,
+    )
+
+    _distance_ft, _above_ft, lateral_ft, source = server_module._ops_speed_correction_geometry(
+        calibration
+    )
+
+    assert source == "ops_rig_offsets"
+    assert lateral_ft == pytest.approx((0.154 + 0.085 - 0.001858) * 3.28084, abs=1e-4)
+
+
+def test_ops_speed_geometry_without_a_rig_keeps_the_iwr_proxy(monkeypatch):
+    monkeypatch.setattr(server_module, "rig_geometry", None)
+    calibration = SimpleNamespace(tee_range_m=1.30, tee_ball_height_m=0.02135, radar_height_m=0.051)
+
+    distance_ft, above_ft, lateral_ft, source = server_module._ops_speed_correction_geometry(
+        calibration
+    )
+
+    assert source == "iwr_or_kld7_proxy"
+    assert distance_ft == pytest.approx(1.30 * 3.28084)
+    assert above_ft == pytest.approx((0.02135 - 0.051) * 3.28084)
+    assert lateral_ft == 0.0
+
+
+def test_live_speed_candidate_uses_the_configured_ops_geometry(monkeypatch):
+    monkeypatch.setattr(server_module, "ball_speed_correction_enabled", True)
+    monkeypatch.setattr(server_module, "ball_speed_correction_distance_ft", 4.2)
+    monkeypatch.setattr(server_module, "ball_speed_correction_ball_above_radar_ft", -0.09)
+    monkeypatch.setattr(server_module, "ball_speed_correction_lateral_ft", 0.2789)
+    monkeypatch.setattr(server_module, "ball_speed_correction_geometry_source", "ops_rig_offsets")
+    shot = Shot(
+        ball_speed_mph=108.0,
+        timestamp=datetime.now(),
+        launch_angle_vertical=19.0,
+        launch_angle_vertical_source="radar",
+    )
+
+    server_module._attach_ball_speed_contract(shot)
+
+    assert shot.ball_speed_mph == 108.0
+    assert shot.experimental_ball_speed_total["status"] == "available"
+    assert shot.experimental_ball_speed_total["inputs"]["ops_ball_lateral_ft"] == 0.2789
+
+
+def test_live_speed_candidate_withholds_estimated_fallback(monkeypatch):
+    monkeypatch.setattr(server_module, "ball_speed_correction_enabled", True)
+    shot = Shot(
+        ball_speed_mph=108.0,
+        timestamp=datetime.now(),
+        launch_angle_vertical=19.0,
+        launch_angle_vertical_source="estimated",
+    )
+    server_module._attach_ball_speed_contract(shot)
+    assert shot.ball_speed_mph == 108.0
+    assert shot.experimental_ball_speed_total["status"] == "withheld"
+    assert "measured" in shot.experimental_ball_speed_total["reason"]
+
+
+class TestCameraShotAnalysisRefused:
+    """Upstream's --camera-shot-analysis never runs live on a fusion unit: it takes
+    ball distance from pixel size, but the IWR gives distance."""
+
+    @pytest.mark.parametrize(
+        "extra",
+        [[], ["--iwr6843"], ["--camera-capture"], ["--iwr6843", "--camera-capture"]],
+        ids=["flag_alone", "iwr", "camera", "iwr_and_camera"],
+    )
+    def test_cli_refuses_camera_shot_analysis_and_says_why(self, monkeypatch, capsys, extra):
+        monkeypatch.setattr(sys, "argv", ["openflight-server", "--camera-shot-analysis", *extra])
+        monkeypatch.setattr(
+            server_module,
+            "init_camera_capture",
+            lambda *a, **k: pytest.fail("camera must not start"),
+        )
+        monkeypatch.setattr(
+            server_module, "start_monitor", lambda **k: pytest.fail("monitor must not start")
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            server_module.main()
+
+        assert exc_info.value.code == 2
+        error = capsys.readouterr().err
+        assert "--camera-shot-analysis is refused on fusion units" in error
+        assert "pixel size" in error
+        assert "the IWR gives distance" in error
+
+    def test_the_estimator_stays_in_the_code_unwired(self):
+        import inspect
+
+        from openflight.camera import ball_flight
+
+        assert callable(ball_flight.estimate_horizontal_launch)
+        source = inspect.getsource(server_module)
+        assert "estimate_horizontal_launch" not in source
+        assert "shot_analysis_enabled" not in source
+
+
+class TestIwrAzimuthCalibration:
+    """Without a horizontal phase reference the IWR's azimuth is uncalibrated."""
+
+    @staticmethod
+    def _run(
+        monkeypatch,
+        *,
+        phase_reference,
+        horizontal_deg=2.25,
+        club_accepted=True,
+        horizontal_status="hlcmf_v1_accepted",
+    ):
+        measurement = SimpleNamespace(
+            accepted=True,
+            angle_deg=18.5,
+            horizontal_deg=horizontal_deg,
+            horizontal_confidence=0.93,
+            horizontal_status=horizontal_status,
+            n_snapshots=18,
+            n_frames=5,
+            component_std_deg=1.4,
+            to_dict=lambda: {},
+        )
+        club_path = SimpleNamespace(
+            accepted=club_accepted,
+            status="accepted" if club_accepted else "rejected_phase_span",
+            path_deg=1.5 if club_accepted else None,
+            confidence=0.8,
+            n_frames=5,
+            candidate_path_deg=1.5,
+            candidate_path_status="candidate_available",
+            candidate_attack_angle_deg=-4.0,
+            attack_angle_status="candidate_available",
+            to_dict=lambda: {},
+        )
+        capture = SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=None,
+            raw=b"raw",
+            dump_duration_s=4.5,
+            error=None,
+            valid=True,
+            sequence=1,
+        )
+        runtime = SimpleNamespace(
+            horizontal_phase_reference_rad=phase_reference,
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture, measurement=measurement, club_path=club_path
+            ),
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+        server_module._process_iwr6843_angle(shot)
+        return shot
+
+    def test_a_low_coherence_radar_horizontal_is_shown_labelled_not_fused(self, monkeypatch):
+        """Shown under its own source, never handed to the camera as IWR's."""
+        shot = self._run(
+            monkeypatch, phase_reference=-0.5, horizontal_status="hlcmf_v1_low_coherence"
+        )
+
+        assert shot.launch_angle_horizontal == pytest.approx(2.25)
+        assert shot.launch_angle_horizontal_source == "radar_low_coherence"
+        assert shot.iwr6843_horizontal_deg is None
+        # the radar's failed its own gate; a camera value that passed replaces it
+        server_module._apply_camera_horizontal_decision(shot, 4.0, 0.3, "camera_only_experimental")
+        assert shot.launch_angle_horizontal == pytest.approx(4.0)
+        assert shot.launch_angle_horizontal_source == "camera_only_experimental"
+
+    @pytest.mark.parametrize("status", ["hlcmf_v3_wide_model_unqualified", None, "future_unknown"])
+    def test_an_unqualified_model_diagnostic_is_experimental_and_not_fused(
+        self, monkeypatch, status
+    ):
+        shot = self._run(
+            monkeypatch,
+            phase_reference=-0.5,
+            horizontal_deg=35,
+            horizontal_status=status,
+        )
+        assert shot.launch_angle_horizontal == 35
+        assert shot.launch_angle_horizontal_source == "radar_model_unqualified"
+        assert shot.iwr6843_horizontal_deg is None
+        assert shot.to_dict()["metrics"]["launch_horizontal"]["status"] == "experimental"
+
+    def test_uncalibrated_radar_horizontal_and_path_are_marked(self, monkeypatch):
+        shot = self._run(monkeypatch, phase_reference=None)
+
+        assert shot.launch_angle_horizontal == pytest.approx(2.25)
+        assert shot.launch_angle_horizontal_source == "radar"
+        assert shot.launch_angle_horizontal_status == "azimuth_uncalibrated"
+        assert shot.experimental_club_path_deg == pytest.approx(1.5)
+        assert shot.experimental_club_path_status == "azimuth_uncalibrated"
+        assert shot.to_dict()["launch_angle_horizontal_status"] == "azimuth_uncalibrated"
+
+    def test_a_phase_reference_clears_the_marks(self, monkeypatch):
+        shot = self._run(monkeypatch, phase_reference=-0.5)
+
+        assert shot.launch_angle_horizontal_status is None
+        assert shot.experimental_club_path_status == "accepted"
+
+    def test_a_rejected_path_keeps_its_own_status(self, monkeypatch):
+        shot = self._run(monkeypatch, phase_reference=None, club_accepted=False)
+
+        assert shot.experimental_club_path_status == "rejected_phase_span"
+
+    def test_a_low_consensus_camera_horizontal_ranks_below_the_radar(self, monkeypatch):
+        """Shown, labelled, and never displacing a radar horizontal."""
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(horizontal_phase_reference_rad=None)
+        )
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now())
+        server_module._apply_camera_horizontal_decision(shot, 6.0, 0.15, "camera_low_consensus")
+        assert shot.launch_angle_horizontal == 6.0
+        assert shot.launch_angle_horizontal_source == "camera_low_consensus"
+
+        server_module._apply_camera_horizontal_decision(shot, 1.0, 0.6, "radar")
+        assert shot.launch_angle_horizontal == 1.0
+        server_module._apply_camera_horizontal_decision(shot, 6.0, 0.15, "camera_low_consensus")
+        assert shot.launch_angle_horizontal == 1.0
+
+    def test_camera_fallback_to_the_radar_horizontal_keeps_its_mark(self, monkeypatch):
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(horizontal_phase_reference_rad=None)
+        )
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime.now())
+
+        server_module._apply_camera_horizontal_decision(shot, 2.25, 0.9, "radar")
+
+        assert shot.launch_angle_horizontal_status == "azimuth_uncalibrated"
+
+
+class TestShotCarryLogText:
+    """The shot line names the carry the UI shows; no table estimate stands beside it."""
+
+    def test_the_shown_ballistic_carry_is_named(self):
+        shot = Shot(ball_speed_mph=75.8, club_speed_mph=50.6, timestamp=datetime.now())
+        shot.launch_angle_vertical = 27.8
+        shot.launch_angle_confidence = 0.5
+        shot.carry_spin_adjusted = 88.0
+        shot.carry_status = "calculated"
+
+        text = server_module._carry_log_text(shot, "ballistic")
+
+        assert text == "carry shown=88 yds (ballistic)"
+
+    def test_without_a_simulated_carry_no_carry_is_shown(self):
+        shot = Shot(ball_speed_mph=75.8, club_speed_mph=50.6, timestamp=datetime.now())
+
+        text = server_module._carry_log_text(shot, None)
+
+        assert text == "carry not measured"
+
+
+class TestBallisticCarryPrecedence:
+    """Finalization is the single writer of carry_spin_adjusted.
+
+    The simulator owns carry whenever the shot's own inputs let it run; otherwise there
+    is no carry (owner decision 1, 25 Oct 2026). Anything already on the shot is
+    replaced either way.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolate_finalization(self, monkeypatch):
+        server_module._reset_shot_sequence()
+        monkeypatch.setattr(server_module, "monitor", None)
+        monkeypatch.setattr(server_module, "kld7_vertical", None)
+        monkeypatch.setattr(server_module, "kld7_horizontal", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        monkeypatch.setattr(server_module, "camera_capture_runtime", None)
+        monkeypatch.setattr(server_module, "ball_speed_correction_enabled", False)
+        monkeypatch.setattr(server_module, "debug_mode", False)
+        monkeypatch.setattr(server_module, "sim_connectors", [])
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *_args, **_kwargs: None)
+        yield
+        _wait_for_shot_finalization_idle()
+
+    @staticmethod
+    def _shot(*, launch_angle: float | None, prefilled_carry: float | None) -> Shot:
+        # Field report, 2026-09-23: a 7-iron where the kiosk showed the 119 yd
+        # spin-table number while the simulator and a commercial launch
+        # monitor both landed near 143 yd.
+        return Shot(
+            ball_speed_mph=104.2,
+            club_speed_mph=83.7,
+            timestamp=datetime(2026, 9, 23, 12, 0, 0),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_7,
+            spin_rpm=5164.0,
+            spin_confidence=0.9,
+            launch_angle_vertical=launch_angle,
+            launch_angle_vertical_source="radar" if launch_angle is not None else None,
+            launch_angle_confidence=0.9 if launch_angle is not None else None,
+            launch_angle_horizontal=1.0 if launch_angle is not None else None,
+            launch_angle_horizontal_source="radar" if launch_angle is not None else None,
+            spin_axis_deg=2.0 if launch_angle is not None else None,
+            spin_axis_source="calculated (D-plane tilt)",
+            inclinometer={"applied_to": ["iwr6843"]},
+            carry_spin_adjusted=prefilled_carry,
+            mode="rolling-buffer",
+        )
+
+    def test_no_carry_replaces_a_prefilled_one_when_ballistics_disabled(self, monkeypatch):
+        monkeypatch.setattr(server_module, "ballistics_enabled", False)
+        shot = self._shot(launch_angle=19.1, prefilled_carry=999.0)
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert shot.carry_spin_adjusted is None
+        assert shot.carry_status == "not_measured"
+
+    def test_no_carry_replaces_a_prefilled_one_without_a_launch_angle(self, monkeypatch):
+        monkeypatch.setattr(server_module, "ballistics_enabled", True)
+        shot = self._shot(launch_angle=None, prefilled_carry=999.0)
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert shot.carry_spin_adjusted is None
+        assert shot.carry_status == "not_measured"
+
+    def test_the_simulator_replaces_a_prefilled_carry(self, monkeypatch):
+        monkeypatch.setattr(server_module, "ballistics_enabled", True)
+        shot = self._shot(launch_angle=19.1, prefilled_carry=999.0)
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert shot.carry_spin_adjusted is not None
+        assert 135.0 < shot.carry_spin_adjusted < 200
+
+    def test_simulator_carry_reaches_sim_connectors_under_its_label(self, monkeypatch):
+        from openflight.sim import resolver
+
+        monkeypatch.setattr(server_module, "ballistics_enabled", True)
+        forwarded = []
+        monkeypatch.setattr(server_module, "_forward_shot_to_simulators", forwarded.append)
+        shot = self._shot(launch_angle=19.1, prefilled_carry=None)
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert forwarded == [shot]
+        # flown on the OPS radial ball speed (no full speed here): an estimated carry,
+        # sent only behind the switch, under its label
+        assert shot.carry_status == "estimated"
+        withheld = server_module.resolve_shot(forwarded[0], server_module.SimPlayerState())
+        assert withheld.carry_yards is None
+        monkeypatch.setattr(resolver, "SIMULATORS_ACCEPT_ESTIMATED", True)
+        resolved = server_module.resolve_shot(forwarded[0], server_module.SimPlayerState())
+        assert resolved.carry_yards == pytest.approx(shot.carry_spin_adjusted)
+        assert resolved.provenance["carry"] == "estimated"
+        assert resolved.carry_yards > 135.0
+
+
+class TestHardwareTriggerPlumbing:
     def test_server_cli_accepts_trigger_speed_alias(self, monkeypatch):
         """The Pi's --trigger-speed spelling reaches hardware trigger setup."""
         captured = {}
@@ -5901,7 +6686,7 @@ class TestHardwareTriggerPlumbing:
         assert captured["trigger_type"] == "sound"
         assert captured["trigger_kwargs"] == {
             "pre_trigger_segments": 18,
-            "source": "sound",
+            "sync_current_capture": False,
         }
 
     @pytest.mark.parametrize("trigger", ["speed"])
@@ -5993,902 +6778,3 @@ class TestHardwareTriggerPlumbing:
                 trigger_type="hardware",
                 sample_rate_ksps=25,
             )
-
-
-class TestBallisticCarryPrecedence:
-    """Finalization is the single writer of carry_spin_adjusted.
-
-    The simulator owns carry whenever it can run; the spin table owns it
-    otherwise. Anything already on the shot is replaced either way.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _isolate_finalization(self, monkeypatch):
-        server_module._reset_shot_sequence()
-        monkeypatch.setattr(server_module, "monitor", None)
-        monkeypatch.setattr(server_module, "kld7_vertical", None)
-        monkeypatch.setattr(server_module, "kld7_horizontal", None)
-        monkeypatch.setattr(server_module, "camera_capture_runtime", None)
-        monkeypatch.setattr(server_module, "ball_speed_correction_enabled", False)
-        monkeypatch.setattr(server_module, "calculated_spin_enabled", False)
-        monkeypatch.setattr(server_module, "debug_mode", False)
-        monkeypatch.setattr(server_module, "sim_connectors", [])
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
-        monkeypatch.setattr(server_module.socketio, "emit", lambda *_args, **_kwargs: None)
-        yield
-        _wait_for_shot_finalization_idle()
-
-    @staticmethod
-    def _shot(*, launch_angle: float | None, prefilled_carry: float | None) -> Shot:
-        # Field report, 2026-09-23: a 7-iron where the kiosk showed the 119 yd
-        # spin-table number while the simulator and a commercial launch
-        # monitor both landed near 143 yd.
-        return Shot(
-            ball_speed_mph=104.2,
-            club_speed_mph=83.7,
-            timestamp=datetime(2026, 9, 23, 12, 0, 0),
-            impact_timestamp=100.0,
-            club=ClubType.IRON_7,
-            spin_rpm=5164.0,
-            spin_confidence=0.9,
-            launch_angle_vertical=launch_angle,
-            launch_angle_confidence=0.9 if launch_angle is not None else None,
-            carry_spin_adjusted=prefilled_carry,
-            mode="rolling-buffer",
-        )
-
-    def test_simulator_overrides_prefilled_table_carry(self, monkeypatch):
-        monkeypatch.setattr(server_module, "ballistics_enabled", True)
-        shot = self._shot(launch_angle=19.1, prefilled_carry=119.2)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        expected = server_module.simulate(server_module.resolve_launch(shot)).carry_yards
-        assert shot.carry_spin_adjusted == pytest.approx(expected)
-        assert shot.carry_spin_adjusted != pytest.approx(119.2)
-        assert shot.carry_spin_adjusted > 135.0
-
-    def test_table_fallback_replaces_prefilled_carry_when_ballistics_disabled(self, monkeypatch):
-        monkeypatch.setattr(server_module, "ballistics_enabled", False)
-        shot = self._shot(launch_angle=19.1, prefilled_carry=999.0)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        expected = server_module.estimate_carry_with_spin(
-            104.2, 5164.0, ClubType.IRON_7, club_speed_mph=83.7
-        )
-        assert shot.carry_spin_adjusted == pytest.approx(expected)
-
-    def test_table_fallback_replaces_prefilled_carry_without_launch_angle(self, monkeypatch):
-        monkeypatch.setattr(server_module, "ballistics_enabled", True)
-        monkeypatch.setattr(server_module, "_ensure_user_facing_launch_angles", lambda _shot: None)
-        shot = self._shot(launch_angle=None, prefilled_carry=999.0)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert shot.carry_spin_adjusted is not None
-        assert shot.carry_spin_adjusted != pytest.approx(999.0)
-        assert 0 < shot.carry_spin_adjusted < 200
-
-    @pytest.mark.parametrize(
-        ("offset_from_floor", "uses_measured_spin"),
-        [(0.0, True), (-0.01, False)],
-    )
-    def test_table_fallback_spin_gate_matches_monitor_reliability(
-        self, monkeypatch, offset_from_floor, uses_measured_spin
-    ):
-        """The fallback trusts measured spin on the same floor SpinResult.is_reliable uses."""
-        from openflight.launch_monitor import SPIN_CONFIDENCE_RELIABLE
-        from openflight.rolling_buffer.types import SpinResult
-
-        confidence = SPIN_CONFIDENCE_RELIABLE + offset_from_floor
-        assert (
-            SpinResult(spin_rpm=5164, confidence=confidence, snr=10.0, quality="medium").is_reliable
-            is uses_measured_spin
-        )
-
-        monkeypatch.setattr(server_module, "ballistics_enabled", False)
-        shot = self._shot(launch_angle=19.1, prefilled_carry=None)
-        shot.spin_confidence = confidence
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        measured = server_module.estimate_carry_with_spin(
-            104.2, 5164.0, ClubType.IRON_7, club_speed_mph=83.7
-        )
-        optimal = server_module.estimate_carry_with_spin(
-            104.2,
-            server_module.get_optimal_spin_for_ball_speed(104.2, ClubType.IRON_7),
-            ClubType.IRON_7,
-            club_speed_mph=83.7,
-        )
-        assert measured != pytest.approx(optimal)
-        expected = measured if uses_measured_spin else optimal
-        assert shot.carry_spin_adjusted == pytest.approx(expected)
-
-    def test_table_fallback_fills_empty_carry(self, monkeypatch):
-        monkeypatch.setattr(server_module, "ballistics_enabled", False)
-        shot = self._shot(launch_angle=19.1, prefilled_carry=None)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert shot.carry_spin_adjusted is not None
-        assert shot.carry_spin_adjusted > 0
-
-    def test_simulator_carry_reaches_sim_connectors(self, monkeypatch):
-        monkeypatch.setattr(server_module, "ballistics_enabled", True)
-        forwarded = []
-        monkeypatch.setattr(server_module, "_forward_shot_to_simulators", forwarded.append)
-        shot = self._shot(launch_angle=19.1, prefilled_carry=None)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert forwarded == [shot]
-        resolved = server_module.resolve_shot(forwarded[0], server_module.SimPlayerState())
-        assert resolved.carry_yards == pytest.approx(shot.carry_spin_adjusted)
-        assert resolved.carry_yards > 135.0
-
-
-class TestIWR6843OnboardTracking:
-    """The firmware tracker is optional: it never blocks TI initialization."""
-
-    class _Radar:
-        def __init__(self, reply=None, error=None):
-            self.reply = reply
-            self.error = error
-            self.commands = []
-
-        def cmd(self, line, window):
-            self.commands.append((line, window))
-            if self.error is not None:
-                raise self.error
-            return self.reply
-
-    class _Runtime:
-        @staticmethod
-        def track_config_command():
-            return "trackCfg 9e-05 0.046875 3.8 0.8 1.45"
-
-    def _monitor(self, radar):
-        from openflight.iwr6843.monitor import IWR6843CaptureMonitor
-
-        monitor = IWR6843CaptureMonitor.__new__(IWR6843CaptureMonitor)
-        monitor.radar = radar
-        monitor.onboard_tracking = False
-        return monitor
-
-    def test_accepted_track_config_turns_on_firmware_tracking(self):
-        radar = self._Radar(reply="trackCfg 9e-05 0.046875 3.8 0.8 1.45\nDone\n")
-        monitor = self._monitor(radar)
-
-        assert monitor._configure_onboard_tracking(self._Runtime.track_config_command()) is True
-        assert monitor.onboard_tracking is True
-        assert radar.commands == [("trackCfg 9e-05 0.046875 3.8 0.8 1.45", 2.0)]
-
-    @pytest.mark.parametrize(
-        "reply",
-        [
-            "'trackCfg' is not recognized as a CLI command\n",
-            "Error: trackCfg value\n",
-            "",
-        ],
-    )
-    def test_firmware_without_tracker_keeps_host_planning(self, reply):
-        monitor = self._monitor(self._Radar(reply=reply))
-
-        assert monitor._configure_onboard_tracking(self._Runtime.track_config_command()) is False
-        assert monitor.onboard_tracking is False
-
-    def test_serial_failure_keeps_host_planning(self):
-        monitor = self._monitor(self._Radar(error=OSError("port closed")))
-
-        assert monitor._configure_onboard_tracking(self._Runtime.track_config_command()) is False
-        assert monitor.onboard_tracking is False
-
-    def _init(self, monkeypatch, tmp_path, radar, **kwargs):
-        from openflight.iwr6843.monitor import IWR6843CaptureMonitor as RealMonitor
-
-        calibration = Calibration.identity()
-        monitors = []
-
-        class FakeCaptureMonitor:
-            def __init__(self, **_kwargs):
-                self.port = "/dev/ttyUSB0"
-                self.radar = radar
-                self.onboard_tracking = False
-                monitors.append(self)
-
-            def start(self, *, armed=True, onboard_track_config=None):
-                self.self_trigger = None
-                self.onboard_tracking = False
-                if onboard_track_config:
-                    RealMonitor._configure_onboard_tracking(self, onboard_track_config)
-                return None
-
-            def stop(self):
-                return None
-
-        monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
-        monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
-        monkeypatch.setattr(
-            "openflight.iwr6843.monitor.tx_order_from_config", lambda _path: "normal"
-        )
-        assert server_module.init_iwr6843(
-            port="/dev/ttyUSB0",
-            config_path="snapshot.cfg",
-            calibration_path="cal.json",
-            output_dir=tmp_path,
-            trigger_pin=17,
-            tee_range_m=1.4,
-            net_range_m=4.064,
-            tx_order="auto",
-            capture_timeout_s=12.0,
-            **kwargs,
-        )
-        return monitors[0]
-
-    def test_init_sends_runtime_limits_to_the_firmware(self, monkeypatch, tmp_path):
-        radar = self._Radar(reply="Done\n")
-
-        monitor = self._init(monkeypatch, tmp_path, radar)
-
-        expected = server_module.iwr6843_runtime.track_config_command()
-        assert radar.commands == [(expected, 2.0)]
-        assert monitor.onboard_tracking is True
-        assert server_module.iwr6843_runtime_config["onboard_tracking"] is True
-        server_module.iwr6843_runtime = None
-
-    def test_init_with_old_firmware_still_succeeds(self, monkeypatch, tmp_path):
-        radar = self._Radar(reply="'trackCfg' is not recognized as a CLI command\n")
-
-        monitor = self._init(monkeypatch, tmp_path, radar)
-
-        assert monitor.onboard_tracking is False
-        assert server_module.iwr6843_runtime_config["onboard_tracking"] is False
-        server_module.iwr6843_runtime = None
-
-    def test_opting_out_never_contacts_the_firmware_tracker(self, monkeypatch, tmp_path):
-        radar = self._Radar(reply="Done\n")
-
-        monitor = self._init(monkeypatch, tmp_path, radar, onboard_track=False)
-
-        assert radar.commands == []
-        assert monitor.onboard_tracking is False
-        assert server_module.iwr6843_runtime_config["onboard_tracking"] is False
-        server_module.iwr6843_runtime = None
-
-    def test_debug_full_capture_bypasses_the_host_planner_but_keeps_the_tracker(
-        self, monkeypatch, tmp_path
-    ):
-        """The tracker's limits feed the onboard result, so a debug run sends them too.
-
-        The monitor's full_capture reads l3dump past the tracker
-        (test_full_capture_reads_the_whole_ring_even_with_the_firmware_tracker).
-        """
-        radar = self._Radar(reply="Done\n")
-        monitor = self._init(monkeypatch, tmp_path, radar, debug=True)
-        expected = server_module.iwr6843_runtime.track_config_command()
-        assert radar.commands == [(expected, 2.0)]
-        assert monitor.onboard_tracking is True
-        assert monitor.slice_planner is None
-        assert server_module.iwr6843_runtime_config["full_capture"] is True
-        server_module.iwr6843_runtime = None
-
-    def test_full_capture_without_debug_is_refused(self, tmp_path):
-        """Without --debug nothing is read back, so a full capture would be silently ignored."""
-        with pytest.raises(ValueError, match="full_capture needs debug"):
-            server_module.init_iwr6843(
-                port="/dev/ttyUSB0",
-                config_path="snapshot.cfg",
-                calibration_path="cal.json",
-                output_dir=tmp_path,
-                trigger_pin=17,
-                tee_range_m=1.4,
-                net_range_m=4.064,
-                tx_order="auto",
-                capture_timeout_s=12.0,
-                full_capture=True,
-            )
-
-
-def _self_trigger_args(**overrides):
-    values = {
-        "iwr6843_self_trigger": False,
-        "iwr6843_self_trigger_bin": None,
-        "iwr6843_self_trigger_snr": None,
-        "iwr6843_self_trigger_offset_m": None,
-        "iwr6843_tee_m": 1.575,
-        "iwr6843_config": "config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg",
-        "sound_pre_trigger": None,
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
-
-
-class TestSelfTriggerCli:
-    """--iwr6843-self-trigger is the one switch; the rest only tune it."""
-
-    def test_off_by_default(self):
-        assert server_module._self_trigger_config(_self_trigger_args()) is None
-
-    @pytest.mark.parametrize(
-        ("flag", "value"),
-        [
-            ("iwr6843_self_trigger_bin", 14),
-            ("iwr6843_self_trigger_snr", 4.0),
-            ("iwr6843_self_trigger_offset_m", 0.1),
-        ],
-    )
-    def test_tuning_without_the_switch_is_refused(self, flag, value):
-        with pytest.raises(ValueError, match="requires --iwr6843-self-trigger"):
-            server_module._self_trigger_config(_self_trigger_args(**{flag: value}))
-
-    def test_switch_alone_watches_past_the_ball_at_snr_1(self):
-        """A tee measured 1.575 m from the enclosure face is 1.602 m from the
-        antenna array (27 mm behind the face): bin 34. The trigger's bin is two
-        short of it, moved 0.2 m (4 bins) downrange by default: 36. A swing's
-        line carries through the ball; a backswing or a waggle does not."""
-        config = server_module._self_trigger_config(_self_trigger_args(iwr6843_self_trigger=True))
-
-        assert (config.tee_bin, config.snr) == (36, 1.0)
-        assert config.command == "triggerCfg 36 1.0 1"
-
-    @pytest.mark.parametrize(
-        ("tee_m", "expected_bin"),
-        [
-            (1.575, 36),  # the default setup
-            (1.524, 35),
-            (1.500, 35),  # ball bin 33: two short (31) plus four
-            (2.200, 50),
-        ],
-    )
-    def test_default_bin_follows_the_tee_distance_from_the_enclosure_face(
-        self, tee_m, expected_bin
-    ):
-        config = server_module._self_trigger_config(
-            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=tee_m)
-        )
-
-        assert config.tee_bin == expected_bin
-
-    @pytest.mark.parametrize(
-        ("offset_m", "expected_bin"),
-        [
-            (0.0, 32),  # two short of the ball, as before the offset
-            (0.1, 34),  # 2.13 bins -> 2
-            (0.2, 36),
-            (-0.1, 30),
-        ],
-    )
-    def test_offset_moves_the_default_bin_by_whole_bins(self, offset_m, expected_bin):
-        config = server_module._self_trigger_config(
-            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_offset_m=offset_m)
-        )
-
-        assert config.tee_bin == expected_bin
-
-    def test_offset_and_an_explicit_bin_are_refused_together(self):
-        with pytest.raises(
-            ValueError, match="--iwr6843-self-trigger-offset-m.*--iwr6843-self-trigger-bin"
-        ):
-            server_module._self_trigger_config(
-                _self_trigger_args(
-                    iwr6843_self_trigger=True,
-                    iwr6843_self_trigger_bin=34,
-                    iwr6843_self_trigger_offset_m=0.2,
-                )
-            )
-
-    def test_an_explicit_bin_drops_the_default_offset(self):
-        config = server_module._self_trigger_config(
-            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_bin=34)
-        )
-
-        assert config.tee_bin == 34
-
-    @pytest.mark.parametrize("offset_m", [float("nan"), float("inf"), 1.01, -1.01])
-    def test_nonfinite_or_huge_offset_is_refused(self, offset_m):
-        with pytest.raises(ValueError, match="offset"):
-            server_module._self_trigger_config(
-                _self_trigger_args(
-                    iwr6843_self_trigger=True, iwr6843_self_trigger_offset_m=offset_m
-                )
-            )
-
-    def test_offset_past_the_capture_window_is_refused(self):
-        with pytest.raises(ValueError, match="outside the first capture window"):
-            server_module._self_trigger_config(
-                # ball bin 33 - 2 - 21 = bin 10, short of the window's bin 20
-                _self_trigger_args(
-                    iwr6843_self_trigger=True, iwr6843_tee_m=1.5, iwr6843_self_trigger_offset_m=-1.0
-                )
-            )
-
-    def test_cli_parses_the_offset(self, monkeypatch):
-        captured = {}
-
-        def fake_init(**kwargs):
-            captured.update(kwargs)
-            raise SystemExit(99)
-
-        monkeypatch.setattr(server_module, "init_iwr6843", fake_init)
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "openflight-server",
-                "--iwr6843",
-                "--iwr6843-self-trigger",
-                "--iwr6843-self-trigger-offset-m",
-                "0.1",
-            ],
-        )
-        with pytest.raises(SystemExit):
-            server_module.main()
-
-        assert captured["self_trigger"].tee_bin == 34
-
-    def test_the_self_trigger_bin_follows_the_array_depth(self):
-        """1.55 m tape: 27 mm deep the ball is bin 34, 16 mm deep (v1 front) bin 33."""
-        args = _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=1.55)
-        default = server_module._self_trigger_config(args)
-        v1 = server_module._self_trigger_config(args, array_depth_m=0.016)
-
-        assert default.tee_bin - v1.tee_bin == 1
-
-    def _main_init_kwargs(self, monkeypatch, *argv):
-        captured = {}
-
-        def fake_init(**kwargs):
-            captured.update(kwargs)
-            raise SystemExit(99)
-
-        monkeypatch.setattr(server_module, "init_iwr6843", fake_init)
-        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
-        with pytest.raises(SystemExit):
-            server_module.main()
-        return captured
-
-    def test_cli_array_depth_flag_reaches_the_monitor_and_the_trigger(self, monkeypatch):
-        captured = self._main_init_kwargs(
-            monkeypatch,
-            "--iwr6843",
-            "--iwr6843-self-trigger",
-            "--iwr6843-tee-m",
-            "1.55",
-            "--iwr6843-array-depth-m",
-            "0.016",
-        )
-        default = self._main_init_kwargs(
-            monkeypatch, "--iwr6843", "--iwr6843-self-trigger", "--iwr6843-tee-m", "1.55"
-        )
-
-        assert (captured["array_depth_m"], captured["array_depth_source"]) == (0.016, "flag")
-        assert default["self_trigger"].tee_bin - captured["self_trigger"].tee_bin == 1
-
-    def test_cli_takes_the_depth_from_this_boards_calibration(self, monkeypatch, tmp_path):
-        reference = json.loads(
-            Path("config/iwr6843_calibration_reference.json").read_text(encoding="utf-8")
-        )
-        cal = tmp_path / "iwr6843_calibration.json"
-        cal.write_text(json.dumps({**reference, "array_depth_m": 0.016}), encoding="utf-8")
-
-        captured = self._main_init_kwargs(monkeypatch, "--iwr6843", "--iwr6843-cal", str(cal))
-
-        assert (captured["array_depth_m"], captured["array_depth_source"]) == (
-            0.016,
-            "calibration",
-        )
-
-    @pytest.mark.parametrize(
-        ("argv", "message"),
-        [
-            (["--iwr6843", "--iwr6843-array-depth-m", "16"], "array depth"),
-            (["--iwr6843", "--iwr6843-array-depth-m", "-0.01"], "array depth"),
-            (["--iwr6843-array-depth-m", "0.016"], "--iwr6843-array-depth-m requires --iwr6843"),
-        ],
-    )
-    def test_cli_refuses_a_bad_array_depth(self, monkeypatch, capsys, argv, message):
-        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        assert exc_info.value.code == 2
-        assert message in capsys.readouterr().err
-
-    def test_the_tee_is_measured_from_the_face_and_the_array_sits_behind_it(self):
-        args = _self_trigger_args(iwr6843_tee_m=1.575)
-
-        assert server_module._iwr6843_tee_range_m(args) == pytest.approx(1.575 + ARRAY_DEPTH_M)
-
-    def test_the_range_gate_options_are_gone(self):
-        """The range gate was removed (2026-09-30): the club track fires. Its
-        track-frame count tuned nothing else, and no fire source is left to pick."""
-        source = inspect.getsource(server_module)
-        for gone in ("--iwr6843-self-trigger-frames", "--iwr6843-self-trigger-source"):
-            assert gone not in source, gone
-
-    def test_bin_outside_the_capture_window_is_refused(self):
-        with pytest.raises(ValueError, match="outside the first capture window"):
-            server_module._self_trigger_config(
-                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_bin=9)
-            )
-
-    def test_explicit_tuning_wins(self):
-        config = server_module._self_trigger_config(
-            _self_trigger_args(
-                iwr6843_self_trigger=True,
-                iwr6843_self_trigger_bin=30,
-                iwr6843_self_trigger_snr=4.5,
-            )
-        )
-
-        assert (config.tee_bin, config.snr) == (30, 4.5)
-
-    def test_snr_under_the_floor_is_refused(self):
-        with pytest.raises(ValueError, match="snr must be >= 1"):
-            server_module._self_trigger_config(
-                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_snr=0.5)
-            )
-
-    @pytest.mark.parametrize(
-        ("overrides", "expected"),
-        [
-            ({}, 16),
-            ({"iwr6843_self_trigger": True}, 16),
-            ({"iwr6843_self_trigger": True, "sound_pre_trigger": 10}, 10),
-            ({"sound_pre_trigger": 20}, 20),
-        ],
-    )
-    def test_ops_pre_trigger_follows_the_trigger_source(self, overrides, expected):
-        assert server_module._ops_pre_trigger_segments(_self_trigger_args(**overrides)) == expected
-
-    @pytest.mark.parametrize(
-        ("overrides", "source"),
-        [({}, "sound"), ({"iwr6843_self_trigger": True}, "iwr6843")],
-    )
-    def test_ops_trigger_kwargs_name_the_trigger_source(self, overrides, source):
-        """The OPS logs name what fired it: the sound gate or the IWR self-trigger."""
-        kwargs = server_module._ops_trigger_kwargs(_self_trigger_args(**overrides))
-        assert kwargs == {
-            "pre_trigger_segments": server_module._ops_pre_trigger_segments(
-                _self_trigger_args(**overrides)
-            ),
-            "source": source,
-        }
-
-    @pytest.mark.parametrize(
-        ("argv", "message"),
-        [
-            (["--iwr6843", "--iwr6843-self-trigger-bin", "3"], "requires --iwr6843-self-trigger"),
-            (["--iwr6843-self-trigger"], "requires --iwr6843"),
-            (["--iwr6843", "--iwr6843-veto-no-ball"], "requires --iwr6843-self-trigger"),
-            (["--iwr6843", "--iwr6843-full-capture"], "--iwr6843-full-capture requires --debug"),
-            (
-                ["--iwr6843", "--iwr6843-self-trigger", "--trigger", "speed"],
-                "use --trigger sound",
-            ),
-        ],
-    )
-    def test_cli_refuses_ambiguous_trigger_setups(self, monkeypatch, capsys, argv, message):
-        monkeypatch.setattr(sys, "argv", ["openflight-server", *argv])
-
-        with pytest.raises(SystemExit) as exc_info:
-            server_module.main()
-
-        assert exc_info.value.code == 2
-        assert message in capsys.readouterr().err
-
-
-class TestSelfTriggerLatency:
-    def _setup(self, monkeypatch, segments):
-        runtime = FakeIWRRuntime()
-        runtime.self_trigger_enabled = True
-        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
-        monkeypatch.setattr(
-            server_module,
-            "monitor",
-            SimpleNamespace(
-                trigger=SimpleNamespace(pre_trigger_segments=segments), sample_rate_ksps=30
-            ),
-        )
-
-    @staticmethod
-    def _latency_records(caplog):
-        return [r for r in caplog.records if "S! -> OPS freeze" in r.getMessage()]
-
-    def test_logs_the_ops_freeze_after_s_bang_not_impact(self, monkeypatch, caplog):
-        """2026-12-01 (Max): the line read "impact -> S!: -2.2 ms". The shot's
-        impact_timestamp is the OPS capture's freeze time, not impact, so the
-        number was S! -> OPS freeze with its sign flipped: the OPS froze 2.2 ms
-        after the Pi sent S!."""
-        self._setup(monkeypatch, segments=16)
-        shot = SimpleNamespace(impact_timestamp=100.0022)  # OPS froze
-
-        with caplog.at_level("INFO"):
-            server_module._check_self_trigger_latency(
-                shot, SimpleNamespace(trigger_timestamp=100.0)  # Pi sent S!
-            )
-
-        (record,) = self._latency_records(caplog)
-        assert record.levelname == "INFO"
-        assert "S! -> OPS freeze: 2.2 ms" in record.getMessage()
-        assert not [r for r in caplog.records if "impact -> S!" in r.getMessage()]
-
-    def test_warns_when_the_ops_froze_past_the_pre_trigger_window(self, monkeypatch, caplog):
-        """A freeze later than the pre-trigger window after S! has lost impact."""
-        self._setup(monkeypatch, segments=16)
-        shot = SimpleNamespace(impact_timestamp=100.080)
-
-        with caplog.at_level("INFO"):
-            server_module._check_self_trigger_latency(
-                shot, SimpleNamespace(trigger_timestamp=100.0)
-            )
-
-        (record,) = self._latency_records(caplog)
-        assert record.levelname == "WARNING"
-        assert "80.0 ms" in record.getMessage() and "68.3 ms" in record.getMessage()
-
-    def test_inside_the_window_is_informational(self, monkeypatch, caplog):
-        # S#16, the self-trigger default: a 12 ms late freeze is inside its 68 ms.
-        self._setup(monkeypatch, segments=16)
-        shot = SimpleNamespace(impact_timestamp=100.012)
-
-        with caplog.at_level("INFO"):
-            server_module._check_self_trigger_latency(
-                shot, SimpleNamespace(trigger_timestamp=100.0)
-            )
-
-        (record,) = self._latency_records(caplog)
-        assert record.levelname == "INFO"
-
-    def test_without_the_ops_split_it_still_logs_the_freeze(self, monkeypatch, caplog):
-        runtime = FakeIWRRuntime()
-        runtime.self_trigger_enabled = True
-        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
-        monkeypatch.setattr(server_module, "monitor", SimpleNamespace())
-
-        with caplog.at_level("INFO"):
-            server_module._check_self_trigger_latency(
-                SimpleNamespace(impact_timestamp=100.003), SimpleNamespace(trigger_timestamp=100.0)
-            )
-
-        (record,) = self._latency_records(caplog)
-        assert "S! -> OPS freeze: 3.0 ms" in record.getMessage()
-
-    def test_sound_gate_mode_logs_nothing(self, monkeypatch, caplog):
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
-
-        with caplog.at_level("INFO"):
-            server_module._check_self_trigger_latency(
-                SimpleNamespace(impact_timestamp=1.0), SimpleNamespace(trigger_timestamp=1.5)
-            )
-
-        assert not self._latency_records(caplog)
-
-
-class _OpenFlightRuntime(FakeIWRRuntime):
-    """Range mode: plans a real late window."""
-
-    def plan_late_window(self, *, ball_speed_mph, launch_angle_deg, spin_rpm):
-        from openflight.iwr6843.late_window import plan_late_window
-
-        if launch_angle_deg is None:
-            return None
-        return plan_late_window("outdoor", ball_speed_mph, launch_angle_deg, spin_rpm or 0.0)
-
-
-class TestLateWindowPublication:
-    """The late window runs after the shot is out and updates it when done."""
-
-    @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch):
-        server_module._reset_shot_sequence()
-        self.emitted = []
-        self.logged = []
-        self.runtime = _OpenFlightRuntime()
-        session = SimpleNamespace(
-            stats={},
-            log_shot=lambda **_kwargs: self.emitted.append(("log_shot", None)),
-            log_late_window=lambda **kwargs: self.logged.append(kwargs),
-        )
-        monkeypatch.setattr(server_module, "iwr6843_runtime", self.runtime)
-        monkeypatch.setattr(server_module, "monitor", None)
-        monkeypatch.setattr(server_module, "kld7_vertical", None)
-        monkeypatch.setattr(server_module, "kld7_horizontal", None)
-        monkeypatch.setattr(server_module, "camera_capture_runtime", None)
-        monkeypatch.setattr(server_module, "ball_speed_correction_enabled", False)
-        monkeypatch.setattr(server_module, "calculated_spin_enabled", False)
-        monkeypatch.setattr(server_module, "ballistics_enabled", True)
-        monkeypatch.setattr(server_module, "debug_mode", False)
-        monkeypatch.setattr(server_module, "sim_connectors", [])
-        monkeypatch.setattr(server_module, "get_session_logger", lambda: session)
-        monkeypatch.setattr(
-            server_module,
-            "_forward_shot_to_simulators",
-            lambda _shot: self.emitted.append(("simulators", None)),
-        )
-        monkeypatch.setattr(
-            server_module.socketio,
-            "emit",
-            lambda event, payload: self.emitted.append((event, payload)),
-        )
-        yield
-        _wait_for_shot_finalization_idle()
-
-    @staticmethod
-    def _shot(launch_angle=12.0):
-        return Shot(
-            ball_speed_mph=160.0,
-            club_speed_mph=108.0,
-            timestamp=datetime(2026, 9, 25, 12, 0, 0),
-            impact_timestamp=100.0,
-            club=ClubType.DRIVER,
-            spin_rpm=2500.0,
-            spin_confidence=0.9,
-            launch_angle_vertical=launch_angle,
-            launch_angle_confidence=0.9,
-            mode="rolling-buffer",
-            shot_number=1,
-        )
-
-    def test_shot_is_published_before_the_late_window_is_queued(self):
-        shot = self._shot()
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        events = [event for event, _payload in self.emitted]
-        assert events.index("shot") < events.index("simulators")
-        assert len(self.runtime.late_window_requests) == 1
-        published = self.emitted[events.index("shot")][1]["shot"]
-        assert published["late_window"]["status"] == "pending"
-        assert published["landing_angle_source"] == "ballistic"
-        assert published["landing_angle_deg"] is not None
-        assert self.runtime.late_window_requests[0]["impact_timestamp"] == 100.0
-
-    def test_measured_descent_replaces_the_ballistic_landing_angle(self):
-        shot = self._shot()
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-        request = self.runtime.late_window_requests[0]
-
-        request["on_measured"]({"method": "model_assisted", "descent_deg": 38.5})
-
-        event, payload = self.emitted[-1]
-        assert event == "shot_update"
-        assert payload["shot"]["landing_angle_deg"] == 38.5
-        assert payload["shot"]["descent_angle_deg"] == 38.5
-        assert payload["shot"]["landing_angle_source"] == "late_window_model_assisted"
-        assert payload["shot"]["late_window"]["status"] == "measured"
-        assert self.logged[0]["record"]["measured"]["descent_deg"] == 38.5
-
-    def test_missed_window_keeps_the_ballistic_landing_angle(self):
-        shot = self._shot()
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-        ballistic = shot.landing_angle_deg
-
-        self.runtime.late_window_requests[0]["on_measured"](None)
-
-        payload = self.emitted[-1][1]
-        assert payload["shot"]["late_window"]["status"] == "missed"
-        assert payload["shot"]["landing_angle_deg"] == ballistic
-        assert payload["shot"]["landing_angle_source"] == "ballistic"
-        assert shot.descent_angle_deg is None
-
-    def test_measurement_without_a_descent_counts_as_missed(self):
-        shot = self._shot()
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        self.runtime.late_window_requests[0]["on_measured"]({"descent_deg": None, "ranges": []})
-
-        assert shot.late_window["status"] == "missed"
-        assert shot.late_window["measured"] == {"descent_deg": None, "ranges": []}
-
-    def test_unqueued_window_is_reported_missed_immediately(self, monkeypatch):
-        monkeypatch.setattr(self.runtime, "measure_late_window", lambda *_args, **_kwargs: False)
-        shot = self._shot()
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert shot.late_window["status"] == "missed"
-
-    def test_no_launch_angle_means_no_late_window(self, monkeypatch):
-        monkeypatch.setattr(server_module, "_ensure_user_facing_launch_angles", lambda _shot: None)
-        shot = self._shot(launch_angle=None)
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert shot.late_window is None
-        assert self.runtime.late_window_requests == []
-
-    def test_net_mode_runtime_plans_nothing(self, monkeypatch):
-        monkeypatch.setattr(server_module, "iwr6843_runtime", FakeIWRRuntime())
-        shot = self._shot()
-
-        server_module._finalize_shot_detected(shot, emit_event="shot")
-
-        assert shot.late_window is None
-
-
-def test_shot_dict_carries_the_late_window_fields():
-    shot = Shot(ball_speed_mph=150.0, timestamp=datetime.now())
-    shot.late_window = {"status": "measured"}
-    shot.descent_angle_deg = 40.0
-    shot.landing_angle_deg = 40.0
-    shot.landing_angle_source = "late_window_model_assisted"
-
-    data = shot.to_dict()
-
-    assert data["late_window"] == {"status": "measured"}
-    assert data["descent_angle_deg"] == 40.0
-    assert data["landing_angle_deg"] == 40.0
-    assert data["landing_angle_source"] == "late_window_model_assisted"
-
-
-
-class TestIWR6843CaptureManifest:
-    """#383: each session that saves dumps writes its setup next to them."""
-
-    @staticmethod
-    def _logger(tmp_path):
-        return SimpleNamespace(
-            session_id="20261203_101500",
-            session_path=tmp_path / "session_20261203_101500_studio.jsonl",
-        )
-
-    @staticmethod
-    def _runtime(monkeypatch, tmp_path, **overrides):
-        config = {
-            "enabled": True,
-            "raw_dump_saved": True,
-            "output_dir": str(tmp_path / "iwr6843"),
-            "array_depth_source": "flag",
-            "radar_height_m": 0.0525,
-            "tilt_source": "command_line",
-            "firmware": {"version": "1.0.5"},
-        }
-        config.update(overrides)
-        monkeypatch.setattr(server_module, "iwr6843_runtime_config", config)
-        monkeypatch.setattr(server_module, "git_commit", lambda: "0123abcd")
-
-    def test_written_next_to_the_dumps_when_they_are_saved(self, monkeypatch, tmp_path):
-        self._runtime(monkeypatch, tmp_path)
-
-        path = server_module._write_iwr6843_capture_manifest(
-            self._logger(tmp_path), {"firmware": "1.2.3", "baud": 115200}
-        )
-
-        assert path == tmp_path / "iwr6843" / "manifest_20261203_101500.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        assert manifest["iwr6843"]["firmware"] == {"version": "1.0.5"}
-        assert manifest["ops243"] == {"firmware": "1.2.3", "baud": 115200}
-        assert manifest["openflight"]["git_commit"] == "0123abcd"
-        assert manifest["not_measured"] == []
-
-    def test_not_written_without_saved_dumps(self, monkeypatch, tmp_path):
-        self._runtime(monkeypatch, tmp_path, raw_dump_saved=False)
-        assert server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
-        assert not (tmp_path / "iwr6843").exists()
-
-    def test_not_written_without_the_iwr(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(server_module, "iwr6843_runtime_config", {"enabled": False})
-        assert server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
-
-    def test_a_write_failure_warns_and_the_session_goes_on(self, monkeypatch, tmp_path, caplog):
-        self._runtime(monkeypatch, tmp_path)
-
-        def fail(*_a, **_k):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(server_module, "write_capture_manifest", fail)
-        with caplog.at_level("WARNING"):
-            assert (
-                server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None) is None
-            )
-        assert "disk full" in caplog.text
-
-    def test_unmeasured_defaults_are_warned_about(self, monkeypatch, tmp_path, caplog):
-        self._runtime(monkeypatch, tmp_path, tilt_source="calibration_file")
-        with caplog.at_level("WARNING"):
-            server_module._write_iwr6843_capture_manifest(self._logger(tmp_path), None)
-        assert "tilt_deg" in caplog.text

@@ -57,6 +57,13 @@ scripts/start-kiosk.sh --mock
 cd ui && npm run dev
 ```
 
+## Contributing test captures
+
+If you have the v3 enclosure with the OV9281 camera, OPS243, IWR6843 and LIS3DH,
+you can contribute a paired camera/radar dataset without writing code. See the
+[tester capture pilot](docs/camera/tester-pilot.md). Raw recordings stay out of
+Git; send the packaged archive through the agreed channel.
+
 ## Code Quality Standards
 
 All checks can be run at once with:

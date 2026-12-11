@@ -18,6 +18,7 @@ from openflight.iwr6843 import doa, tracking, trajectory
 from openflight.iwr6843.calibration import Calibration
 from openflight.iwr6843.doa import TX2_VERTICAL_TDM_TAU_S  # noqa: F401 - re-exported
 from openflight.iwr6843.dump import is_range_snapshot, parse_dump, project_tx_pair
+from openflight.iwr6843.music import LAM
 from openflight.iwr6843.tracking import BallTrack, Geometry
 from openflight.iwr6843.trajectory import TrajectoryFit
 
@@ -40,17 +41,20 @@ TH_GATE_RAD = -0.0436  # -2.5 deg: late-track corrupted zone starts
 #   TrackMan-scored: SW 1.31 / 9i 2.50 / 7i 3.17 deg holdout.
 POLICY_FAR = {"dominance": True, "x_max_m": 3.8}
 POLICY_ANCHORED = {"anchor_tee": True, "th_gate_rad": TH_GATE_RAD}
-NOTCH_SPACING_MS = 26.93  # MTI notch comb: loop phase ~ 0 mod 2pi
+# MTI notch comb: a ball whose loop-to-loop phase 4*pi*v*T/lambda is ~0 mod
+# 2pi looks static within a burst; spacing lambda / (2 T) per dump
+# (``notch_spacing_ms``): 26.9 m/s at 2 TX, 17.9 m/s at 3 TX.
 # Dirichlet attenuation width: suppression is >50% only within ~2 m/s of a
-# notch center. n=1 (26.93) is EXCLUDED: wedge balls there are close-range/
-# strong enough to survive, and treating them as notched costs the anchor
-# (SW 2.1 -> 7 deg regression when tried).
+# notch center. n=1 is EXCLUDED: at 2 TX wedge balls there survive and
+# treating them as notched costs the anchor; at 3 TX it is below every
+# class's ball-speed floor.
 NOTCH_HALF_WIDTH_MS = 2.5
+NOTCH_MIN_ORDER = 2
 FAST_BALL_MS = 55.0
 
 # slowest RADIAL speed a real ball can read, per class: must sit ABOVE the
 # class's post-impact club (~0.7x ball) and the flying tee (~25 m/s), or
-# they steal the RANSAC track (the 2026-07-14 driver/SW live bug).
+# they steal the range track (the 2026-07-14 driver/SW live bug).
 # NOTE these floors assume adult full-swing speeds; a junior's driver ball
 # (~35 m/s radial) would need the class floors scaled or a max-range-reached
 # candidate rule in the tracker (next-session item).
@@ -63,16 +67,37 @@ CLUB_MIN_BALL_MS: dict[str, float] = {
 }
 
 
-def near_mti_notch(speed_ms: float, half_width_ms: float = NOTCH_HALF_WIDTH_MS) -> bool:
-    """True when a radial speed sits inside the burst-MTI notch comb."""
-    n = round(speed_ms / NOTCH_SPACING_MS)
-    return n >= 2 and abs(speed_ms - n * NOTCH_SPACING_MS) < half_width_ms
+def notch_spacing_ms(loop_period_s: float) -> float:
+    """Burst-MTI notch spacing, m/s, for one dump's same-TX loop period.
+
+    A target advancing a whole number of half wavelengths per loop cancels.
+    """
+    return LAM / (2.0 * loop_period_s)
+
+
+def near_mti_notch(
+    speed_ms: float,
+    *,
+    loop_period_s: float,
+    half_width_ms: float = NOTCH_HALF_WIDTH_MS,
+) -> bool:
+    """True when a radial speed sits inside this dump's burst-MTI notch comb."""
+    spacing = notch_spacing_ms(loop_period_s)
+    n = round(speed_ms / spacing)
+    return n >= NOTCH_MIN_ORDER and abs(speed_ms - n * spacing) < half_width_ms
 
 
 # no-measurement gate: junk captures (ring overwritten, notch-broken tracks)
 # produce thin ragged tracks whose angles AND speed are wrong; a product
 # says "no read" instead (2026-07-14: 3 driver + 2 5i captures)
 REJECT_RMS_BINS = 0.50
+# The OPS-blind search (``moving_ball_range_track``) keeps one peak per loop. With the
+# ball's four (tracking.BALL_MAX_PEAKS_PER_LOOP) it finds the ball on Oct 27 shot 1, but on
+# the field dumps its most-inliers rule then lifts the golfer's ~20 m/s walks over the ball
+# (Outdoors-test-1 001 / arm6 002, Outdoors-test-5 001: 20.2-20.7 m/s against OPS
+# 29.9-43.8 m/s) and gives Oct 24 shot 13's 20 m/s ball a 35 m/s walk. Only a search
+# bounded by the OPS speed takes the extra peaks.
+LCMF_SEARCH_MAX_PEAKS_PER_LOOP = 1
 REJECT_MIN_INLIERS = 28
 REJECT_MIN_SPAN_S = 0.015
 
@@ -333,6 +358,43 @@ def prepare_shot_dump(
     )
 
 
+def moving_ball_range_track(
+    prepared: PreparedShotDump,
+    *,
+    club: str | None,
+    net_range_m: float | None,
+) -> tuple[BallTrack | None, str]:
+    """Select the production moving-ball track without tee geometry or timing."""
+    geometry = prepared.geometry
+    maximum_range_m = tracking.track_max_range_m(net_range_m)
+    minimum_speed_ms = CLUB_MIN_BALL_MS[club_class(club)]
+    scope = "burst"
+    track = tracking.find_ball(
+        prepared.mti(scope),
+        geometry,
+        max_range_m=maximum_range_m,
+        min_ball_ms=minimum_speed_ms,
+        max_peaks_per_loop=LCMF_SEARCH_MAX_PEAKS_PER_LOOP,
+    )
+    if track_broken(track) or (
+        track is not None and near_mti_notch(track.speed_ms, loop_period_s=geometry.loop_period_s)
+    ):
+        window_track = tracking.find_ball(
+            prepared.mti("window"),
+            geometry,
+            max_range_m=maximum_range_m,
+            min_ball_ms=minimum_speed_ms,
+            max_peaks_per_loop=LCMF_SEARCH_MAX_PEAKS_PER_LOOP,
+        )
+        if not track_broken(window_track) and (
+            track_broken(track)
+            or window_track.rms_bins < track.rms_bins
+            or window_track.n_inliers >= track.n_inliers
+        ):
+            track, scope = window_track, "window"
+    return track, scope
+
+
 def process_dump(
     raw: bytes,
     cal: Calibration,
@@ -366,25 +428,9 @@ def process_dump(
                 tdm_tau_s = TX2_VERTICAL_TDM_TAU_S
         prepared = prepare_shot_dump(raw, loop_period_s=loop_period_s)
     geo = prepared.geometry
-    mti = prepared.mti()
-    max_r = tracking.track_max_range_m(net_range_m)
-    klass = club_class(club)
-    min_ms = CLUB_MIN_BALL_MS[klass]
-    track = tracking.find_ball(mti, geo, max_range_m=max_r, min_ball_ms=min_ms)
-
-    notch_used = False
-    if track_broken(track) or (track is not None and near_mti_notch(track.speed_ms)):
-        # burst-MTI notches balls near n x 26.93 m/s and shatters their
-        # range walk; the window-scope filter keeps them (statics still
-        # cancel over the full window)
-        mti_w = prepared.mti("window")
-        track_w = tracking.find_ball(mti_w, geo, max_range_m=max_r, min_ball_ms=min_ms)
-        if not track_broken(track_w) and (
-            track_broken(track)
-            or track_w.rms_bins < track.rms_bins
-            or track_w.n_inliers >= track.n_inliers
-        ):
-            mti, track, notch_used = mti_w, track_w, True
+    track, track_scope = moving_ball_range_track(prepared, club=club, net_range_m=net_range_m)
+    mti = prepared.mti(track_scope)
+    notch_used = track_scope == "window"
     result = ShotMeasurement(
         geometry=geo,
         ball_found=track is not None,
@@ -433,7 +479,10 @@ def process_dump(
         )
         snaps = [(t, r, s) for t, r, s, _snr in series]
         # policy from PER-SHOT observables (see POLICY_* above)
-        if near_mti_notch(track.speed_ms) or track.speed_ms >= FAST_BALL_MS:
+        if (
+            near_mti_notch(track.speed_ms, loop_period_s=geo.loop_period_s)
+            or track.speed_ms >= FAST_BALL_MS
+        ):
             result.policy = "far"
             fit = trajectory.fit_two_ray(
                 snaps, cal, min_explained=0.70, weighted=True, **POLICY_FAR

@@ -25,6 +25,16 @@ export interface SimShotInfo {
   provenance: Record<string, 'measured' | 'estimated'>;
 }
 
+/** A shot withheld from the simulators: a fusion unit sends only what it measured. */
+export interface SimShotNotSent {
+  /** Why, e.g. "spin not measured". */
+  reason: string;
+  missing: string[];
+  /** The withheld shot's `Shot.timestamp`. */
+  shot_timestamp: string;
+  targets: string[];
+}
+
 export interface SwingSpeedEvent {
   peak_speed_mph: number;
   timestamp: string;
@@ -62,4 +72,19 @@ export interface DebugShotLog {
     launch_detected: boolean;
   } | null;
   club: string;
+}
+
+/** The air the next shot's raw flight uses (server `air_conditions`). */
+export interface AirConditions {
+  air_density_kg_m3: number;
+  /** "bme280": the sensor's reading; "isa_default": standard air, with the reason. */
+  source: 'bme280' | 'isa_default';
+  temperature_c: number | null;
+  /** Absolute station pressure. */
+  pressure_hpa: number | null;
+  humidity_pct: number | null;
+  measured_at: number | null;
+  age_s: number | null;
+  reason: string | null;
+  density_altitude_ft: number | null;
 }

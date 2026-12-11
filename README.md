@@ -58,9 +58,11 @@ Everything together is
 roughly **$857**. Full staged breakdown in the
 [parts list](docs/get-started/parts.md#cost-summary).
 
-Without an angle radar you still get ball speed, club speed, smash factor,
-experimental spin, and estimated carry. The angle radar adds measured launch
-angle and experimental club path.
+Without an angle radar you still get ball speed, club speed and smash factor,
+all along the radar's line of sight, and experimental spin. Carry, launch angle
+and spin axis need the angle radar: an OPS-only unit shows them as not measured
+rather than filling in table values. The angle radar adds measured launch angle,
+the flight model's carry and experimental club path.
 
 > **⚠️ The K-LD7 angle radars are deprecated.** The supported angle radar is now the **TI IWR6843**. Don't buy K-LD7s for a new build; their software support remains for existing builds only. See the [full parts list](docs/get-started/parts.md) for details and links.
 
@@ -109,13 +111,11 @@ See the **[Raspberry Pi Setup Guide](docs/setup/raspberry-pi.md)** for details a
 # Default: rolling buffer mode with sound trigger
 scripts/start-kiosk.sh
 
-# With the IWR6843 angle radar (OPS243 on the Pi GPIO UART).
-# Geometry values are examples — measure your own unit; the defaults come from
-# the old enclosure. See docs/iwr6843/mounting.md#measure-the-geometry.
+# With the IWR6843 angle radar (OPS243 on the Pi GPIO UART). The radar's
+# placement comes from the rig file; the ball box, aim and ranges from the
+# unit's setup record (~/.config/openflight/setup.json), not from flags.
 scripts/start-kiosk.sh --iwr6843 \
   --ops-port /dev/ttyAMA0 \
-  --iwr6843-tee-m 1.575 --iwr6843-net-m 4.064 \
-  --iwr6843-tilt-deg 5.5 --iwr6843-radar-height-m 0.229 \
   --iwr6843-ball-height-m 0.021
 
 # With legacy K-LD7 hardware (measure the mount tilt first)
@@ -214,13 +214,13 @@ The OPS243-A transmits a 24 GHz signal. When it bounces off a moving object (the
 
 ### Positioning
 
-Place the unit so the ball sits **about 1.8-2.0 m (6-6.5 ft) in front of the enclosure front**, pointing down the target line; closer, the OPS can saturate on woods and driver. The exact standard is still being benchmarked ([#385](https://github.com/open-flight/openflight/issues/385)):
+Place the OPS243-A **3-5 feet behind the tee**, pointing down the target line:
 
 ```
                 Ball Flight Direction
                 ======================>
 
-[Tee]  ←--- ~1.8-2.0 m ---→  [OPS243-A]
+[Tee]  ←--- 3-5 ft ---→  [OPS243-A]
 ```
 
 The IWR6843 has stricter mounting and measurement requirements; use the
@@ -256,7 +256,8 @@ print("Swing when ready...")
 shot = monitor.wait_for_shot(timeout=60)
 if shot:
     print(f"Ball Speed: {shot.ball_speed_mph:.1f} mph")
-    print(f"Est. Carry: {shot.estimated_carry_yards:.0f} yards")
+    # None when the shot lacks a launch angle, spin or spin axis: nothing is filled in
+    print(f"Carry: {shot.reported_carry_yards} yards")
 
 monitor.stop()
 monitor.disconnect()
@@ -317,6 +318,7 @@ Areas of interest:
 
 - **Better spin detection**: A dechirped Doppler-sideband estimator is in development (`scripts/analysis/replay_spin_dechirp.py`) — help validating it against launch-monitor truth data is especially welcome
 - **Mobile app**: Bluetooth connection to phone
+- **Camera/radar test captures**: if you have the full sensor set, the [tester guide](docs/tester-guide/README.md) walks you through setup and free play, and the [technical reference](docs/camera/tester-pilot.md) covers what it records
 - **IWR6843 self-trigger testers**: Experimental IWR6843 firmware that triggers on the shot by itself needs testing on real OpenFlight rigs. If you have a working build with an IWR6843, say so on [Discord](https://discord.gg/w8hhG4WVMN)
 
 ### Running Tests
@@ -327,7 +329,7 @@ uv run pytest tests/ -v
 
 ## Documentation
 
-📖 **Full documentation site: <https://open-flight.github.io/openflight/>**
+📖 **Full documentation site: <https://openflight.dev/docs/>**
 
 Build it locally with `make docs` (serves at `localhost:8000`).
 
@@ -340,6 +342,7 @@ Build it locally with `make docs` (serves at `localhost:8000`).
 - **[Geekworm X1202/X1206 Operator Guide](docs/build/battery.md)** — Batteries, Pi setup, native telemetry, and warnings
 - **[IWR6843 Operator Guide](docs/iwr6843/index.md)** — Wire, flash, mount, aim, and calibrate the angle radar
 - **[LIS3DH Inclinometer Setup](docs/build/inclinometer.md)**: Add enclosure-level compensation to IWR6843 tilt
+- **[BME280 Air-Density Sensor](docs/build/air-sensor.md)**: Fly the raw flight in the air it was hit in
 - **[Connecting the OPS243 to the Pi](docs/build/ops243-uart.md)** — GPIO UART; required before adding the IWR6843
 - **[IWR6843 Firmware Developer Guide](docs/development/firmware.md)** — Build the firmware from source (not needed to flash the prebuilt image)
 - **[Enclosure & Case](https://github.com/open-flight/openflight-enclosure)** — The printed case, in its own repository

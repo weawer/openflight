@@ -8,6 +8,9 @@ import pytest
 import serial
 
 from openflight.ops243 import Direction, OPS243Radar
+from types import SimpleNamespace
+from openflight import ops243 as ops243_module
+from openflight.ops243 import Direction, OPS243Radar, parse_firmware_version
 
 
 class TestParseReading:
@@ -190,10 +193,7 @@ class TestReadSpeedNonblocking:
         """When several lines arrive together, the newest valid reading wins."""
         radar = OPS243Radar.__new__(OPS243Radar)
         radar.serial = _ChunkedSpeedSerial(
-            [
-                '{"magnitude":21.0, "speed":-21.22}\n'
-                '{"magnitude":90.0, "speed":-44.07}\n'
-            ]
+            ['{"magnitude":21.0, "speed":-21.22}\n{"magnitude":90.0, "speed":-44.07}\n']
         )
         radar._json_mode = True
         radar._unit = "mph"
@@ -210,10 +210,7 @@ class TestReadSpeedNonblocking:
         """Multi-object JSON should expose all speed candidates."""
         radar = OPS243Radar.__new__(OPS243Radar)
         radar.serial = _ChunkedSpeedSerial(
-            [
-                '{"magnitude":[900.0, 120.0, 80.0], '
-                '"speed":[-55.0, -101.0, 42.0]}\n'
-            ]
+            ['{"magnitude":[900.0, 120.0, 80.0], "speed":[-55.0, -101.0, 42.0]}\n']
         )
         radar._json_mode = True
         radar._unit = "mph"
@@ -241,13 +238,21 @@ class TestPreparePersistedRollingBuffer:
         radar = OPS243Radar.__new__(OPS243Radar)
         radar.serial = FakeSerial()
 
-        monkeypatch.setattr(radar, "set_units", lambda unit: calls.append(("set_units", unit.value)))
-        monkeypatch.setattr(radar, "set_transmit_power", lambda value: calls.append(("set_transmit_power", value)))
-        monkeypatch.setattr(radar, "set_sample_rate", lambda value: calls.append(("set_sample_rate", value)))
+        monkeypatch.setattr(
+            radar, "set_units", lambda unit: calls.append(("set_units", unit.value))
+        )
+        monkeypatch.setattr(
+            radar, "set_transmit_power", lambda value: calls.append(("set_transmit_power", value))
+        )
+        monkeypatch.setattr(
+            radar, "set_sample_rate", lambda value: calls.append(("set_sample_rate", value))
+        )
         monkeypatch.setattr(
             radar,
             "rearm_rolling_buffer",
-            lambda pre_trigger_segments: calls.append(("rearm_rolling_buffer", pre_trigger_segments)),
+            lambda pre_trigger_segments: calls.append(
+                ("rearm_rolling_buffer", pre_trigger_segments)
+            ),
         )
         monkeypatch.setattr(
             radar,
@@ -283,8 +288,12 @@ class TestPreparePersistedRollingBuffer:
         radar = OPS243Radar.__new__(OPS243Radar)
         radar.serial = FakeSerial()
 
-        monkeypatch.setattr(radar, "set_units", lambda unit: calls.append(("set_units", unit.value)))
-        monkeypatch.setattr(radar, "set_transmit_power", lambda value: calls.append(("set_transmit_power", value)))
+        monkeypatch.setattr(
+            radar, "set_units", lambda unit: calls.append(("set_units", unit.value))
+        )
+        monkeypatch.setattr(
+            radar, "set_transmit_power", lambda value: calls.append(("set_transmit_power", value))
+        )
         monkeypatch.setattr(
             radar,
             "enter_rolling_buffer_mode",
@@ -521,17 +530,22 @@ class _StaggeredDrainSerial:
 
     def __init__(self, chunks):
         self.timeout = 1.0
+        self.now = 0.0
         self._chunks = iter(sorted(chunks, key=lambda item: item[0]))
         self._next_time, self._next_chunk = next(self._chunks)
-        self._started = time.monotonic()
         self.read_bytes = bytearray()
 
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
     def read(self, _size):
-        remaining = self._next_time - (time.monotonic() - self._started)
-        if remaining > 0:
-            time.sleep(min(remaining, self.timeout))
-        if time.monotonic() - self._started < self._next_time:
+        if self._next_time > self.now + self.timeout:
+            self.now += self.timeout
             return b""
+        self.now = max(self.now, self._next_time)
         chunk = self._next_chunk
         self.read_bytes.extend(chunk)
         try:
@@ -547,21 +561,15 @@ class _StaggeredDrainSerial:
 class TestSerialDrain:
     """Startup must wait through a short USB pause inside an active dump."""
 
-    def test_drain_waits_for_late_dump_tail(self):
-        radar = OPS243Radar.__new__(OPS243Radar)
-        radar.port = "/dev/ttyACM0"
-        radar.baud = OPS243Radar.DEFAULT_BAUD
-        radar.serial = _StaggeredDrainSerial([(0.0, b"head"), (0.6, b"tail")])
+    def test_drain_waits_for_late_dump_tail(self, monkeypatch):
+        radar = _drain_radar(monkeypatch, [(0.0, b"head"), (0.6, b"tail")])
 
         radar._drain_serial(max_wait=2.0)
 
         assert bytes(radar.serial.read_bytes) == b"headtail"
 
-    def test_drain_rejects_a_stream_that_misses_the_deadline(self):
-        radar = OPS243Radar.__new__(OPS243Radar)
-        radar.port = "/dev/ttyACM0"
-        radar.baud = OPS243Radar.DEFAULT_BAUD
-        radar.serial = _StaggeredDrainSerial([(0.0, b"head"), (1.2, b"tail")])
+    def test_drain_rejects_a_stream_that_misses_the_deadline(self, monkeypatch):
+        radar = _drain_radar(monkeypatch, [(0.0, b"head"), (1.2, b"tail")])
         original_timeout = radar.serial.timeout
 
         with pytest.raises(ConnectionError, match=r"did not quiesce.*4 bytes drained"):
@@ -1005,7 +1013,7 @@ class TestInternalSpeedTrigger:
         monkeypatch.setattr(radar, "_send_command", lambda _command: "")
 
         assert radar.rearm_internal_speed_trigger() is True
-        response = radar.wait_for_hardware_trigger(timeout=1.0, discard_pending_input=False)
+        response = radar.wait_for_hardware_trigger(timeout=1.0)
 
         assert response == dump.decode("ascii")
 
@@ -1020,7 +1028,7 @@ class TestInternalSpeedTrigger:
         )
 
         radar.configure_for_internal_speed_trigger(trigger_threshold_mph=25)
-        response = radar.wait_for_hardware_trigger(timeout=1.0, discard_pending_input=False)
+        response = radar.wait_for_hardware_trigger(timeout=1.0)
 
         assert response == dump.decode("ascii")
 
@@ -1030,10 +1038,10 @@ class TestInternalSpeedTrigger:
         radar = self._radar(_ScheduledSerial([(0.05, tail)]))
 
         started = time.time()
-        response = radar.wait_for_hardware_trigger(timeout=5.0, detect_orphaned_dump=True)
+        response = radar.wait_for_hardware_trigger(timeout=5.0)
 
         assert response == ""
-        assert radar.last_hardware_trigger_orphaned_dump is True
+        assert radar.last_hardware_trigger_outcome == "discarded_dump"
         assert time.time() - started < 2.0
 
     def test_non_dump_output_is_not_reported_as_orphaned_dump(self):
@@ -1041,20 +1049,50 @@ class TestInternalSpeedTrigger:
         chatter = b'{"WindowFunction" : "Generated Hann Window"}\r\n{"speed":-12.0}\r\n'
         radar = self._radar(_ScheduledSerial([(0.05, chatter)]))
 
-        response = radar.wait_for_hardware_trigger(timeout=0.3, detect_orphaned_dump=True)
+        response = radar.wait_for_hardware_trigger(timeout=0.3)
 
         assert response == ""
-        assert radar.last_hardware_trigger_orphaned_dump is False
+        assert radar.last_hardware_trigger_outcome == "timeout"
 
-    def test_orphaned_dump_detection_is_opt_in(self):
-        """Without opting in, the sound path keeps waiting out its timeout."""
+    def test_one_lost_dump_detector_serves_both_trigger_paths(self):
+        """The sound path's wait ends on the same orphaned tail: a Q array before any
+        capture marker, at any size, with no opt-in."""
         tail = b"1789,1763,1742]}\r\n" + TestWaitForHardwareTrigger._DUMP[2]
+        assert len(tail) < OPS243Radar.DISCARDED_DUMP_MIN_BYTES
         radar = self._radar(_ScheduledSerial([(0.05, tail)]))
 
         started = time.time()
-        response = radar.wait_for_hardware_trigger(timeout=0.6)
+        response = radar.wait_for_hardware_trigger(timeout=5.0, gate_edge_time=lambda: None)
 
         assert response == ""
-        assert radar.last_hardware_trigger_orphaned_dump is False
-        assert time.time() - started >= 0.6
+        assert radar.last_hardware_trigger_outcome == "discarded_dump"
+        assert time.time() - started < 2.0
 
+
+def _drain_radar(monkeypatch, chunks):
+    radar = OPS243Radar.__new__(OPS243Radar)
+    radar.port = "/dev/ttyACM0"
+    radar.baud = OPS243Radar.DEFAULT_BAUD
+    radar.serial = _StaggeredDrainSerial(chunks)
+    clock = SimpleNamespace(monotonic=radar.serial.monotonic, sleep=radar.serial.sleep)
+    monkeypatch.setattr(ops243_module, "time", clock)
+    return radar
+
+
+class TestParseFirmwareVersion:
+    """The ?V reply parser shared by baud negotiation and the output-options probe."""
+
+    @pytest.mark.parametrize(
+        "reply,expected",
+        [
+            ('{"Version":"1.3.0"}', "1.3.0"),
+            ('noise\r\n{"Version": "1.3.2"}\r\n', "1.3.2"),
+            ('{"Product":"OPS243"}\n{"Version":"1.2.5"}', "1.2.5"),
+            ("", None),
+            ("\x00\xff garbage at the wrong baud", None),
+            ('{"Version":', None),
+            ('["Version"]', None),
+        ],
+    )
+    def test_parse(self, reply, expected):
+        assert parse_firmware_version(reply) == expected

@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from openflight.iwr6843.antennas import AntennaLayout
 from openflight.iwr6843.calibration import Calibration
 from openflight.iwr6843.calibration_session import (
     clone_calibration,
     estimated_track_start_range_m,
 )
-from openflight.iwr6843.lcmf import LCMFResult, estimate_lcmf_v1
+from openflight.iwr6843.dump import PARTIAL_DUMP_SUFFIX, is_partial_dump_path
+from openflight.iwr6843.lcmf import LCMFResult, antenna_layout, estimate_lcmf_v1
 from openflight.iwr6843.shot import process_dump
 
 
@@ -50,6 +52,9 @@ class ReplayRecord:
     track_inliers: int | None = None
     track_start_range_m: float | None = None
     error: str | None = None
+    # a replay of an older session runs today's model, not the one it recorded
+    estimator: str | None = None
+    antenna_basis: str | None = None
 
     @property
     def accepted(self) -> bool:
@@ -75,6 +80,8 @@ class ReplayRecord:
             "track_inliers": self.track_inliers,
             "track_start_range_m": self.track_start_range_m,
             "error": self.error,
+            "estimator": self.estimator,
+            "antenna_basis": self.antenna_basis,
         }
 
 
@@ -151,8 +158,12 @@ def input_from_dump(
     ball_speed_mph: float,
     club: str | None = None,
 ) -> ReplayInput:
-    """Create a replay input for one standalone dump."""
+    """Create a replay input for one standalone dump; a partial dump is refused."""
     path = Path(dump_path).expanduser()
+    if is_partial_dump_path(path):
+        raise ValueError(
+            f"{path.name} is an incomplete dump ({PARTIAL_DUMP_SUFFIX}); it is never replayed"
+        )
     return ReplayInput(
         source=str(path),
         shot_number=None,
@@ -160,6 +171,14 @@ def input_from_dump(
         ball_speed_mph=float(ball_speed_mph),
         club=club,
     )
+
+
+def _antenna_basis(calibration: Calibration) -> str | None:
+    """How LCMF will place this calibration's antennas, if it can place them."""
+    try:
+        return antenna_layout(calibration).basis
+    except ValueError:  # no rig layout and no radar height either
+        return None
 
 
 def replay_capture(
@@ -172,7 +191,7 @@ def replay_capture(
     grid_step_deg: float = 0.5,
     estimator=estimate_lcmf_v1,
 ) -> ReplayRecord:
-    """Run LCMF-v1 on one saved dump."""
+    """Run the LCMF estimator on one saved dump."""
     if not replay_input.capture_path.is_file():
         return ReplayRecord(
             source=replay_input.source,
@@ -219,6 +238,10 @@ def replay_capture(
             track_rms_bins=measurement.track_rms_bins,
             track_inliers=measurement.track_inliers,
             track_start_range_m=estimated_track_start_range_m(track_measurement, calibration),
+            estimator=(
+                measurement.to_dict().get("estimator") if hasattr(measurement, "to_dict") else None
+            ),
+            antenna_basis=_antenna_basis(calibration),
         )
     except Exception as error:  # pylint: disable=broad-exception-caught
         return ReplayRecord(
@@ -235,19 +258,52 @@ def replay_capture(
 def build_replay_calibration(
     calibration_path: str | Path,
     *,
-    tee_range_m: float,
+    tee_range_m: float | None,
     tilt_deg: float | None,
     radar_height_m: float | None,
     ball_height_m: float,
+    board_rotation_deg: float | None = None,
+    roll_deg: float | None = None,
+    effective_snapshot: dict | None = None,
 ) -> Calibration:
-    """Load array calibration and apply replay geometry overrides."""
-    return clone_calibration(
+    """Load array calibration and apply replay geometry overrides.
+
+    Without ``board_rotation_deg`` the radar height is a legacy single height
+    (`lcmf.antenna_layout`); with it, the rig-derived phase centre's. ``roll_deg``
+    is the shot's recorded roll (a unit that verified and zeroed it).
+    """
+    calibration = clone_calibration(
         Calibration.load(str(calibration_path)),
         tee_range_m=tee_range_m,
         tilt_deg=tilt_deg,
         radar_height_m=radar_height_m,
         ball_height_m=ball_height_m,
+        board_rotation_deg=board_rotation_deg,
+        roll_deg=roll_deg,
     )
+    if effective_snapshot is not None:
+        for name in (
+            "range_bias_m",
+            "lateral_tee_offset_m",
+            "tee_range_uncertainty_m",
+            # the plane the floor bounce came from, below the hitting surface
+            "reflecting_plane_depth_m",
+        ):
+            if effective_snapshot.get(name) is not None:
+                setattr(calibration, name, float(effective_snapshot[name]))
+        if "antenna_layout" in effective_snapshot:
+            layout = effective_snapshot["antenna_layout"]
+            if layout is None:
+                calibration.antennas = None
+            else:
+                if layout.get("patches") != "levm_ecad":
+                    raise ValueError("recorded custom antenna coordinates are unavailable")
+                calibration.antennas = AntennaLayout(
+                    board_rotation_deg=float(layout["board_rotation_deg"]),
+                    rx_row_height_m=float(layout["rx_row_height_m"]),
+                    basis=layout["basis"],
+                )
+    return calibration
 
 
 def write_records(records: Iterable[ReplayRecord], path: str | Path, output_format: str) -> None:

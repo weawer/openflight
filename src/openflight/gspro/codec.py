@@ -68,7 +68,9 @@ class GSProCodec:
                 SideSpin=round(resolved.side_spin_rpm, 0),
                 HLA=round(resolved.hla, 1),
                 VLA=round(resolved.vla, 1),
-                CarryDistance=round(resolved.carry_yards, 1),
+                CarryDistance=(
+                    round(resolved.carry_yards, 1) if resolved.carry_yards is not None else None
+                ),
             ),
             ClubData=self._measured_club_fields(resolved, has_club_speed),
             ShotDataOptions=ShotDataOptions(
@@ -92,7 +94,10 @@ class GSProCodec:
         have to fill it in.
         """
         club = {"Speed": round(resolved.club_speed_mph, 1) if has_club_speed else 0.0}
-        if resolved.provenance.get("club_path") != "estimated":
+        if (
+            resolved.provenance.get("club_path") != "estimated"
+            and resolved.club_path_deg is not None
+        ):
             club["Path"] = round(resolved.club_path_deg, 1)
         return club
 

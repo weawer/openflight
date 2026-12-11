@@ -72,6 +72,8 @@ def test_range_evidence_is_not_serialized_to_session_json():
 def _cal(tee_range_m=1.372):
     cal = Calibration.load("config/iwr6843_calibration_reference.json")
     cal.tee_range_m = tee_range_m
+    # mount height these synthetic tracks were built for
+    cal.meta["radar_height_m"] = 0.1524
     return cal
 
 
@@ -136,6 +138,7 @@ def test_experimental_path_candidate_unwraps_vertical_references_through_time():
 
 
 def test_aim_offset_is_added():
+    """The aim offset is added to club path (+ = boresight right of the target line)."""
     without = club.estimate_club_path(
         _synth_club(0.0), _cal(), ops_club_speed_mph=OPS_CLUB_MPH, impact_t_s=IMPACT_S, tdm_sign=1
     )
@@ -148,6 +151,9 @@ def test_aim_offset_is_added():
         aim_offset_deg=2.0,
     )
     assert with_offset.path_deg == pytest.approx(without.path_deg + 2.0, abs=0.01)
+    assert without.club_path_frame == "unit_boresight"
+    assert with_offset.club_path_frame == "target_line"
+    assert without.to_dict()["club_path_frame"] == "unit_boresight"
 
 
 def test_phase_reference_removes_board_electrical_phase_bias():
@@ -436,7 +442,7 @@ def test_window_handed_to_the_tracker_ends_at_impact(monkeypatch):
     seen: list[tuple[float, float]] = []
     real_find_club = club.find_club
 
-    def spy(mti, geo, *, tee_range_m, window_s, ops_club_speed_mph, impact_t_s):
+    def spy(mti, geo, *, tee_range_m, window_s, ops_club_speed_mph, impact_t_s, **kwargs):
         seen.append(window_s)
         return real_find_club(
             mti,
@@ -445,6 +451,7 @@ def test_window_handed_to_the_tracker_ends_at_impact(monkeypatch):
             window_s=window_s,
             ops_club_speed_mph=ops_club_speed_mph,
             impact_t_s=impact_t_s,
+            **kwargs,
         )
 
     monkeypatch.setattr(club, "find_club", spy)
@@ -704,3 +711,45 @@ def test_club_search_does_not_fit_the_ball():
         "the fixture's mover must be trackable with gates that admit it, "
         f"proving the club search (not a broken dump) excluded it; got {wide}"
     )
+
+
+class TestRangeEvidenceStatus:
+    """The club range track carries its own identity verdict to camera fusion."""
+
+    @staticmethod
+    def _estimate(offset=4.0, ops_club_speed_mph=OPS_CLUB_MPH):
+        return club.estimate_club_path(
+            _synth_club(offset),
+            _cal(),
+            ops_club_speed_mph=ops_club_speed_mph,
+            impact_t_s=IMPACT_S,
+            tdm_sign=1,
+        )
+
+    def test_accepted_track_evidence_is_accepted(self):
+        result = self._estimate()
+        assert result.status == "accepted"
+        assert result.range_evidence.status == "accepted"
+
+    def test_speed_mismatch_marks_the_track_rejected(self):
+        result = self._estimate(0.0, ops_club_speed_mph=20.0)
+        assert result.range_evidence is not None
+        assert result.range_evidence.status == "rejected_club_speed_mismatch"
+
+    def test_impact_contact_mismatch_marks_the_track_rejected(self, monkeypatch):
+        real_find_club = club.find_club
+
+        def shifted_selection(*args, **kwargs):
+            selection = real_find_club(*args, **kwargs)
+            selection.impact_error_m = club.CLUB_MAX_IMPACT_ERROR_M + 0.01
+            return selection
+
+        monkeypatch.setattr(club, "find_club", shifted_selection)
+        assert self._estimate().range_evidence.status == "rejected_impact_contact_mismatch"
+
+    def test_a_rejected_azimuth_does_not_reject_the_range_track(self, monkeypatch):
+        # Camera fusion uses only the IWR range; a phase failure says nothing about it.
+        monkeypatch.setattr(club, "CLUB_MAX_PHASE_SPAN_RAD", 1e-9)
+        result = self._estimate()
+        assert result.status == "rejected_phase_span"
+        assert result.range_evidence.status == "accepted"

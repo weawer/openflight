@@ -56,7 +56,23 @@ def parse_scaler_crop(value: str | None) -> tuple[int, int, int, int] | None:
     return x, y, width, height
 
 
-def parse_args() -> argparse.Namespace:
+def parse_zone_box(value: str | None) -> tuple[int, int, int, int] | None:
+    """Parse the tester's placement box, X0,Y0,X1,Y1 in this mode's pixels."""
+    if value is None:
+        return None
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("--zone-box must be X0,Y0,X1,Y1")
+    try:
+        x0, y0, x1, y1 = (int(part) for part in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--zone-box must contain integers") from exc
+    if min(x0, y0) < 0 or x1 <= x0 or y1 <= y0:
+        raise argparse.ArgumentTypeError("--zone-box must have X1 > X0 >= 0 and Y1 > Y0 >= 0")
+    return x0, y0, x1, y1
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--width", type=int, default=640)
@@ -95,16 +111,30 @@ def parse_args() -> argparse.Namespace:
         metavar="X,Y,W,H",
         help="Optional Picamera2 ScalerCrop in sensor coordinates",
     )
+    parser.add_argument(
+        "--zone-box",
+        type=parse_zone_box,
+        metavar="X0,Y0,X1,Y1",
+        help=(
+            "The tester's confirmed placement box in this mode's pixels: the hitting "
+            "zone is measured there instead of the fixed centre-lower box"
+        ),
+    )
     parser.add_argument("--target-mean-low", type=float, default=80.0)
     parser.add_argument("--target-mean-high", type=float, default=150.0)
     parser.add_argument("--max-clipped-pct", type=float, default=1.0)
     parser.add_argument("--max-dark-pct", type=float, default=5.0)
     parser.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Start immediately instead of waiting for Enter",
+    )
+    parser.add_argument(
         "--outdir",
         type=Path,
         default=Path.home() / "openflight_sessions" / "camera_exposure_calibration",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def save_pgm(path: Path, image: np.ndarray) -> None:
@@ -175,8 +205,72 @@ def score_result(result: dict, args: argparse.Namespace) -> float:
     return penalty
 
 
-def summarize_images(images: np.ndarray, exposure_us: int, gain: float) -> dict:
-    """Calculate image exposure statistics for one setting."""
+def miss_reason(best: dict, results: list[dict], args: argparse.Namespace) -> str:
+    """Why no tested setting was acceptable, in the direction the best one missed."""
+    problems = []
+    too_dark = best["mean"] < args.target_mean_low
+    too_bright = best["mean"] > args.target_mean_high
+    if too_dark:
+        problems.append(f"too dark (mean {best['mean']:.1f}, target {args.target_mean_low:g}+)")
+    elif too_bright:
+        problems.append(
+            f"too bright (mean {best['mean']:.1f}, target up to {args.target_mean_high:g})"
+        )
+    if best["clipped_pct"] > args.max_clipped_pct:
+        problems.append(f"{best['clipped_pct']:.2f}% clipped (limit {args.max_clipped_pct:g}%)")
+    if best["dark_pct"] > args.max_dark_pct:
+        problems.append(f"{best['dark_pct']:.2f}% near black (limit {args.max_dark_pct:g}%)")
+    if too_dark:
+        brighter_clip = any(
+            result["mean"] > best["mean"] and result["clipped_pct"] > args.max_clipped_pct
+            for result in results
+        )
+        advice = (
+            "brighter settings clip, so the view spans more light than one setting covers: "
+            "light the hitting area or keep bright sky out of view"
+            if brighter_clip
+            else "add light, or sweep a longer exposure or higher gain"
+        )
+    elif too_bright or best["clipped_pct"] > args.max_clipped_pct:
+        advice = "run a lower exposure sweep or reduce scene brightness"
+    else:
+        advice = "add light to the dark parts of the view"
+    return f"the best setting is {', '.join(problems) or 'outside the target'}; {advice}."
+
+
+def black_level_dn(metadata: dict) -> float | None:
+    """The sensor black level in 8-bit raw DN (libcamera reports a 16-bit scale)."""
+    levels = metadata.get("SensorBlackLevels")
+    if not levels:
+        return None
+    return float(np.mean(levels)) / 256.0
+
+
+def summarize_images(
+    images: np.ndarray,
+    exposure_us: int,
+    gain: float,
+    zone_box: tuple[int, int, int, int] | None = None,
+) -> dict:
+    """Calculate image exposure statistics for one setting.
+
+    The hitting zone is recorded too, since outdoors the sky clips at any usable
+    setting: ``zone_box`` when given, else rows 45-90 %, columns 20-80 %.
+    """
+    height, width = images.shape[1:3]
+    if zone_box is not None:
+        x0, y0, x1, y1 = (
+            min(max(int(zone_box[0]), 0), width),
+            min(max(int(zone_box[1]), 0), height),
+            min(max(int(zone_box[2]), 0), width),
+            min(max(int(zone_box[3]), 0), height),
+        )
+        source = "placement_box"
+    else:
+        x0, y0 = round(width * 0.2), round(height * 0.45)
+        x1, y1 = round(width * 0.8), round(height * 0.9)
+        source = "fixed"
+    zone = images[:, y0:y1, x0:x1]
     return {
         "exposure_us": exposure_us,
         "gain": gain,
@@ -187,6 +281,10 @@ def summarize_images(images: np.ndarray, exposure_us: int, gain: float) -> dict:
         "p99": float(np.percentile(images, 99)),
         "clipped_pct": float(np.mean(images >= 250) * 100.0),
         "dark_pct": float(np.mean(images <= 5) * 100.0),
+        "zone_median": float(np.median(zone)),
+        "zone_clipped_pct": float(np.mean(zone >= 250) * 100.0),
+        "zone_source": source,
+        "zone_box_px": [x0, y0, x1, y1],
     }
 
 
@@ -240,9 +338,10 @@ def main() -> int:
             f"({args.stream})"
         )
         print(f"Output: {session_dir}")
-        print("Place the enclosure/ball in normal setup. Press Enter to start...")
-        with open("/dev/tty", encoding="utf-8") as terminal:
-            terminal.readline()
+        if not args.no_prompt:
+            print("Place the enclosure/ball in normal setup. Press Enter to start...")
+            with open("/dev/tty", encoding="utf-8") as terminal:
+                terminal.readline()
 
         for exposure_us in args.exposures_us:
             if exposure_us >= frame_duration_us:
@@ -281,10 +380,11 @@ def main() -> int:
                         request.release()
 
                 stack = np.stack(images)
-                result = summarize_images(stack, exposure_us, gain)
+                result = summarize_images(stack, exposure_us, gain, args.zone_box)
                 result["score"] = score_result(result, args)
                 result["metadata_exposure_us"] = int(metadata[-1].get("ExposureTime", exposure_us))
                 result["metadata_gain"] = float(metadata[-1].get("AnalogueGain", gain))
+                result["metadata_black_level_dn"] = black_level_dn(metadata[-1])
                 results.append(result)
 
                 stem = f"exp{exposure_us:04d}_gain{gain:g}".replace(".", "p")
@@ -326,8 +426,8 @@ def main() -> int:
     )
     if not acceptable:
         print(
-            "  Reason: every tested setting missed the target window. "
-            "Run a lower exposure sweep or reduce scene brightness."
+            "  Reason: every tested setting missed the target window: "
+            + miss_reason(best, results, args)
         )
     print(f"Saved previews and results: {session_dir}")
     return 0

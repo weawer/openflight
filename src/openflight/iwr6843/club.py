@@ -22,9 +22,11 @@ samples happen to sit.
 
 The LEVM's board-specific electrical phase zero is removed first via
 ``phase_reference_rad``. Installation yaw remains a separate additive
-``aim_offset_deg``. Keeping those corrections separate is important: a
-constant phase bias rotates every recovered Cartesian position, so it also
-rotates the fitted velocity direction and does not cancel out of club path.
+``aim_offset_deg``: -(target yaw), added to the path as to every horizontal
+angle (``openflight.horizontal_frame``). Keeping those corrections
+separate is important: a constant phase bias rotates every recovered
+Cartesian position, so it also rotates the fitted velocity direction and does
+not cancel out of club path.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from openflight.horizontal_frame import frame_for, to_reported_deg
 from openflight.iwr6843 import doa, tracking, trajectory
 from openflight.iwr6843.calibration import Calibration
 from openflight.iwr6843.dump import parse_dump
@@ -48,25 +51,17 @@ from openflight.iwr6843.shot import (
 
 logger = logging.getLogger(__name__)
 
-MPH_PER_MS = 2.23694
+MPH_PER_MS = tracking.MPH_PER_MS
 
 # The search gate is ASYMMETRIC about the tee, because the clubhead cannot be
 # beyond the ball before it strikes the ball. Admitting the post-tee region
-# lets most-inliers RANSAC prefer a slow body/hands mover (~10 m/s, projection
+# lets the most-inliers search prefer a slow body/hands mover (~10 m/s, projection
 # 0.28-0.32) over the real clubhead (~30 m/s): with a symmetric +/-0.6 m gate
 # that happened on 5 of the 14 2026-07-25 captures, and the club was found on
 # only 12. Capping at the tee finds it on 14 of 14.
 CLUB_APPROACH_DEPTH_M = 0.6  # observed approach spans 0.90-1.33 m at a 1.372 m tee
 CLUB_GATE_TEE_MARGIN_M = 0.05  # ~1 range bin, so samples at the tee are not clipped
 CLUB_GATE_MIN_RANGE_M = 0.35  # antenna near field; nothing closer is a clubhead
-
-
-def club_gate_m(tee_range_m: float) -> tuple[float, float]:
-    """Range gate the clubhead approaches the tee through."""
-    return (
-        max(CLUB_GATE_MIN_RANGE_M, tee_range_m - CLUB_APPROACH_DEPTH_M),
-        tee_range_m + CLUB_GATE_TEE_MARGIN_M,
-    )
 
 
 # Radial speed bounds. Measured pre-impact: 24.7-37.9 m/s for 66-88 mph clubs.
@@ -78,6 +73,8 @@ CLUB_SPEED_BOUNDS_MS = (18.0, 45.0)
 
 CLUB_MIN_FRAMES = 4
 CLUB_MIN_SNAPSHOTS = 24
+# Bounded candidate budget, not a physical target count.
+CLUB_MAX_PEAKS_PER_LOOP = 3
 
 # How many frames of approach history to fit, counting BACK from impact -- not
 # a ring slot. The clubhead's useful range walk spans 0.90-1.33 m (measured,
@@ -120,6 +117,21 @@ CLUB_TRACK_SPEED_LIMIT_MS = (12.0, 60.0)
 # imperfect impact timestamp without admitting a mover that misses the tee.
 CLUB_MAX_IMPACT_ERROR_M = 0.20
 
+
+def club_gate_m(tee_range_m: float, tee_uncertainty_m: float = 0.0) -> tuple[float, float]:
+    """The club search gate: the approach up to the ball, widened by the range's uncertainty."""
+    unc = max(0.0, float(tee_uncertainty_m))
+    return (
+        max(CLUB_GATE_MIN_RANGE_M, tee_range_m - CLUB_APPROACH_DEPTH_M - unc),
+        tee_range_m + CLUB_GATE_TEE_MARGIN_M + unc,
+    )
+
+
+def impact_error_limit_m(tee_uncertainty_m: float = 0.0) -> float:
+    """How far the club's walk may end from the ball's range: wider when only a prior."""
+    return max(CLUB_MAX_IMPACT_ERROR_M, 2.0 * max(0.0, float(tee_uncertainty_m)))
+
+
 # Ceiling on the azimuth swing across the window, measured on PER-FRAME medians
 # (see phase_span_rad). Tangential speed is at most ~20 m/s at a ~1.1 m range,
 # so the azimuth rate stays under ~18 rad/s; over six 4 ms frames that is
@@ -135,11 +147,19 @@ CLUB_MAX_PHASE_DEVIATION_RAD = 0.6
 
 @dataclass(frozen=True)
 class ClubRangeEvidence:
-    """Transient club range trajectory shared with camera fusion."""
+    """Transient club range trajectory shared with camera fusion.
+
+    ``status`` is the verdict of the track's identity gates (OPS speed, tee
+    contact), not of the phase-based path.
+    """
 
     track: tracking.BallTrack
     geometry: tracking.Geometry
     impact_t_s: float
+    status: str = "accepted"
+    # The walk's ranges are apparent (bin times resolution): the true range is less by the
+    # board's range bias. The camera's depth lookup subtracts it (camera/range_query.py).
+    range_bias_m: float = 0.0
 
 
 @dataclass
@@ -177,6 +197,11 @@ class ClubPathResult:
     path_pre_frames: int = 0
     path_post_frames: int = 0
     path_post_speed_scale: float = 1.0
+    club_path_frame: str = "unit_boresight"
+    # The ball's angles take a verified unit's roll; the club path does not yet (about
+    # 0.2 deg at a 3 deg roll and a -4 deg attack).
+    roll: str = "roll not applied"
+    club_anchor_alignment: dict | None = None
     # Kept in memory only. Session JSON already records the scalar track
     # diagnostics above; serializing the fitted object would couple replay
     # files to Python implementation details.
@@ -350,6 +375,7 @@ def find_club(
     window_s: tuple[float, float],
     ops_club_speed_mph: float,
     impact_t_s: float,
+    tee_uncertainty_m: float = 0.0,
 ) -> ClubTrackSelection | None:
     """Track the clubhead's approach inside the pre-impact window.
 
@@ -361,9 +387,9 @@ def find_club(
       the ball.
     - The gate's upper edge at the tee. Before impact the clubhead is always
       short of the ball, so anything beyond the tee is body, hands, or clutter
-      -- and being slower, it wins most-inliers RANSAC when admitted.
+      -- and being slower, it wins the most-inliers search when admitted.
     """
-    lo, hi = club_gate_m(tee_range_m)
+    lo, hi = club_gate_m(tee_range_m, tee_uncertainty_m)
     ops_speed_ms = ops_club_speed_mph / MPH_PER_MS
     projection_lo, projection_hi = CLUB_SPEED_PROJECTION_RANGE
     speed_bounds_ms = (
@@ -378,6 +404,7 @@ def find_club(
         speed_bounds_ms=speed_bounds_ms,
         min_ball_ms=max(speed_bounds_ms[0], ops_speed_ms * CLUB_PREFERRED_SPEED_RATIO),
         time_window_s=window_s,
+        max_peaks_per_loop=CLUB_MAX_PEAKS_PER_LOOP,
     )
     mode = "ops_speed_prior"
     if track is None:
@@ -391,6 +418,7 @@ def find_club(
             speed_bounds_ms=CLUB_SPEED_BOUNDS_MS,
             min_ball_ms=CLUB_SPEED_BOUNDS_MS[0],
             time_window_s=window_s,
+            max_peaks_per_loop=CLUB_MAX_PEAKS_PER_LOOP,
         )
         mode = "broad_fallback"
     if track is None:
@@ -535,7 +563,7 @@ def experimental_path_candidate(
     phase_tx3: np.ndarray,
     frames: np.ndarray,
     *,
-    aim_offset_deg: float = 0.0,
+    aim_offset_deg: float | None = None,
     phase_reference_rad: float | None = None,
 ) -> tuple[float | None, str, float | None]:
     """Fuse TX2 horizontal motion through time without midpoint branch flips.
@@ -607,7 +635,7 @@ def experimental_path_candidate(
             / max(float(np.mean(r_array)), 1e-9)
         )
     )
-    path_deg = math.degrees(math.atan2(v_y, v_x)) + aim_offset_deg
+    path_deg = float(to_reported_deg(math.degrees(math.atan2(v_y, v_x)), aim_offset_deg))
     status = "candidate_available"
     if abs(path_deg) > 30.0:
         status = "candidate_out_of_bounds"
@@ -622,7 +650,7 @@ def estimate_club_path(
     *,
     ops_club_speed_mph: float,
     impact_t_s: float | None,
-    aim_offset_deg: float = 0.0,
+    aim_offset_deg: float | None = None,
     phase_reference_rad: float | None = None,
     tdm_sign: int = 1,
     window_policy: ClubWindowPolicy | None = None,
@@ -664,10 +692,24 @@ def estimate_club_path(
         window_s=window_s,
         ops_club_speed_mph=ops_club_speed_mph,
         impact_t_s=impact_t_s,
+        tee_uncertainty_m=cal.tee_range_uncertainty_m,
     )
     if selection is None:
         return ClubPathResult(status="rejected_no_club_track")
     track = selection.track
+    low, high = CLUB_SPEED_PROJECTION_RANGE
+    speed_mismatch = not low <= selection.speed_ratio <= high
+    impact_mismatch = selection.impact_error_m > impact_error_limit_m(cal.tee_range_uncertainty_m)
+    # a track failing its identity gates is kept for replay but never becomes camera depth
+    track_status = (
+        "rejected_ambiguous_club_track"
+        if track.ambiguity is not None
+        else "rejected_club_speed_mismatch"
+        if speed_mismatch
+        else "rejected_impact_contact_mismatch"
+        if impact_mismatch
+        else "accepted"
+    )
 
     result = ClubPathResult(
         status="pending",
@@ -685,12 +727,18 @@ def estimate_club_path(
         path_pre_frames=window_policy.path_pre_frames,
         path_post_frames=window_policy.path_post_frames,
         path_post_speed_scale=window_policy.path_post_speed_scale,
+        club_path_frame=frame_for(aim_offset_deg),
         range_evidence=ClubRangeEvidence(
             track=track,
             geometry=geo,
             impact_t_s=impact_t_s,
+            status=track_status,
+            range_bias_m=float(getattr(cal, "range_bias_m", 0.0) or 0.0),
         ),
     )
+    if track.ambiguity is not None:
+        result.status = track_status
+        return result
 
     path_window_s = impact_centered_window_s(
         geo,
@@ -723,10 +771,6 @@ def estimate_club_path(
         track.rms_bins,
     )
 
-    low, high = CLUB_SPEED_PROJECTION_RANGE
-    speed_mismatch = not low <= selection.speed_ratio <= high
-    impact_mismatch = selection.impact_error_m > CLUB_MAX_IMPACT_ERROR_M
-
     (
         result.candidate_attack_angle_deg,
         result.attack_angle_status,
@@ -754,7 +798,7 @@ def estimate_club_path(
     tdm = cube3.reshape(n_frames, loops, n_tx, n_rx, n_samples)
     # Range-snapshot dumps (production) are already range-domain; raw-ADC
     # dumps (replay of older captures) still need the range FFT. Mirror
-    # lcmf._tx2_horizontal_proxy: FFTing an already-FFT'd range snapshot a
+    # lcmf._tx2_phase_snapshots: FFTing an already-FFT'd range snapshot a
     # second time would flatten a real peak into noise.
     rfft = tdm if is_range_snapshot(_meta3) else np.fft.fft(tdm, axis=-1)
     tdm = rfft - rfft.mean(axis=1, keepdims=True)
@@ -913,7 +957,7 @@ def estimate_club_path(
         result.status = "rejected_azimuth_fit"
         return result
 
-    result.path_deg = path_deg + aim_offset_deg
+    result.path_deg = float(to_reported_deg(path_deg, aim_offset_deg))
     result.confidence = _confidence(result)
     result.status = "accepted"
     logger.info(

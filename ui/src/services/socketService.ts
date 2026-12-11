@@ -1,8 +1,9 @@
 import { io, type Socket } from 'socket.io-client';
-import { useSystemStore } from '../stores/useSystemStore';
+import { useSystemStore, type Handed } from '../stores/useSystemStore';
 import { useShotStore } from '../stores/useShotStore';
 import { useCameraStore, type CameraCaptureSettings } from '../stores/useCameraStore';
 import { useDebugStore } from '../stores/useDebugStore';
+import { useAirStore } from '../stores/useAirStore';
 import {
   type Shot,
   type SessionState,
@@ -11,11 +12,23 @@ import {
   type TriggerStatus,
   type IWRSetupStatus,
 } from '../types/shot';
-import type { DebugReading, RadarConfig, DebugShotLog, SimShotInfo, SimStatus } from '../types/socket';
+import type {
+  AirConditions,
+  DebugReading,
+  RadarConfig,
+  DebugShotLog,
+  SimShotInfo,
+  SimShotNotSent,
+  SimStatus,
+} from '../types/socket';
 import type { PowerStatus } from '../types/power';
+import type { ReadyLight } from '../types/readyLight';
+import { kioskRestartingLight } from '../utils/readyLight';
 import { getServerOrigin } from '../utils/serverOrigin';
 import { handleShotMessage, handleShotUpdate, type ShotMessage, type ShotUpdateMessage } from './handleShotMessage';
 import { ingestSessionClub } from './sessionClubSync';
+import { ingestHandedness } from '../utils/handedness';
+import { uiExtensions } from '../extensions';
 import { remainingShotsAfterClear } from './sessionClear';
 import { useProfileStore } from '../stores/useProfileStore';
 import type { ProfilesSnapshot } from '../types/profile';
@@ -25,6 +38,8 @@ const SOCKET_URL = getServerOrigin();
 class SocketService {
   private socket: Socket | null = null;
   private sessionClearedListeners = new Set<() => void>();
+  private setupChangedListeners = new Set<(snapshot: unknown) => void>();
+  private connectListeners = new Set<() => void>();
 
   connect() {
     if (this.socket) return;
@@ -43,8 +58,15 @@ class SocketService {
     }
   }
 
+  /** Send one event to the kiosk; dropped while disconnected. */
+  emit(event: string, payload: unknown) {
+    this.socket?.emit(event, payload);
+  }
+
   private setupListeners() {
     if (!this.socket) return;
+    const socket = this.socket;
+    uiExtensions.forEach((extension) => extension.onSocket?.(socket));
 
     this.socket.on('connect', () => {
       console.log('Connected to server');
@@ -55,11 +77,16 @@ class SocketService {
       this.socket?.emit('get_radar_config');
       this.socket?.emit('get_camera_capture_settings');
       this.socket?.emit('get_profiles');
+      uiExtensions.forEach((extension) => extension.onConnect?.(socket));
+      this.connectListeners.forEach((listener) => listener());
     });
 
     this.socket.on('disconnect', () => {
       console.log('Disconnected from server');
-      useSystemStore.getState().setConnected(false);
+      const systemStore = useSystemStore.getState();
+      systemStore.setConnected(false);
+      // The kiosk is restarting or gone: never leave a green light up.
+      systemStore.setReadyLight(kioskRestartingLight(systemStore.readyLight));
       useShotStore.getState().finishShotProcessing();
     });
 
@@ -73,10 +100,12 @@ class SocketService {
     });
 
     this.socket.on('shot', (data: ShotMessage) => {
+      uiExtensions.forEach((extension) => extension.onShotMessage?.('shot', data));
       handleShotMessage(data);
     });
 
     this.socket.on('shot_update', (data: ShotUpdateMessage) => {
+      uiExtensions.forEach((extension) => extension.onShotMessage?.('shot_update', data));
       handleShotUpdate(data);
     });
 
@@ -94,6 +123,14 @@ class SocketService {
       useSystemStore.getState().setPowerStatus(data);
     });
 
+    this.socket.on('air_conditions', (data: AirConditions) => {
+      useAirStore.getState().setConditions(data);
+    });
+
+    this.socket.on('ready_light', (data: ReadyLight) => {
+      useSystemStore.getState().setReadyLight(data);
+    });
+
     this.socket.on('sim_shot', (data: SimShotInfo) => {
       useSystemStore.getState().setLatestSimShot(data);
     });
@@ -102,12 +139,19 @@ class SocketService {
       console.warn(`Sim send failed (${data.target}): ${data.reason}`);
     });
 
-    this.socket.on('sim_shot_dropped', (data: { reason: string }) => {
-      console.warn(`Sim shot dropped: ${data.reason}`);
+    this.socket.on('sim_shot_dropped', (data: SimShotNotSent) => {
+      console.warn(`Sim shot not sent: ${data.reason}`);
+      useSystemStore.getState().setSimShotNotSent(data);
     });
 
     this.socket.on('club_changed', (data: { club: string }) => {
       ingestSessionClub(data.club);
+    });
+
+    this.socket.on('handedness', ingestHandedness);
+
+    this.socket.on('setup_changed', (snapshot: unknown) => {
+      this.setupChangedListeners.forEach((listener) => listener(snapshot));
     });
 
     this.socket.on('profiles', (data: ProfilesSnapshot) => {
@@ -200,6 +244,21 @@ class SocketService {
     };
   }
 
+  /** Every (re)connect to the kiosk, which may have restarted since. */
+  onConnect(listener: () => void) {
+    this.connectListeners.add(listener);
+    return () => {
+      this.connectListeners.delete(listener);
+    };
+  }
+
+  onSetupChanged(listener: (snapshot: unknown) => void) {
+    this.setupChangedListeners.add(listener);
+    return () => {
+      this.setupChangedListeners.delete(listener);
+    };
+  }
+
   clearSession(profileId: string) {
     this.socket?.emit('clear_session', { profile_id: profileId });
   }
@@ -223,6 +282,10 @@ class SocketService {
   uploadCloud() {
     useSystemStore.getState().setCloudUploadStatus('running', 'Uploading...');
     this.socket?.emit('upload_cloud');
+  }
+
+  setHandedness(handed: Handed) {
+    this.socket?.emit('set_handedness', { handed });
   }
 
   setClub(club: string) {

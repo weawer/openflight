@@ -109,6 +109,24 @@ def test_subscriber_is_seeded_with_state_then_latest_shot():
     assert events[1][1]["ball_speed_mph"] == 151.0
 
 
+def test_live_and_replayed_phone_shots_share_the_canonical_records():
+    broker = ShotStreamBroker()
+    first = broker.subscribe()
+    records = {"launch_horizontal": {"value": None, "status": "not_measured", "reason": "withheld"}}
+    broker.publish_shot(_shot_data(launch_angle_horizontal=70.6, metrics=records), final=False)
+    provisional = _drain(first)[0][1]
+    assert provisional["launch_angle_horizontal"] is None
+    assert provisional["metrics"]["launch_horizontal"]["reason"] == "withheld"
+    records = {"launch_horizontal": {"value": -2.5, "status": "experimental", "reason": None}}
+    broker.publish_shot(_shot_data(launch_angle_horizontal=70.6, metrics=records), final=True)
+    final = _drain(first)[0][1]
+    replay = _drain(broker.subscribe())[0][1]
+    assert final == replay
+    assert final["event_id"] == provisional["event_id"]
+    assert final["launch_angle_horizontal"] == -2.5
+    assert final["metrics"]["launch_horizontal"]["status"] == "experimental"
+
+
 def test_stream_route_seeds_current_state_then_session_shots(monkeypatch, tmp_path):
     broker = ShotStreamBroker(heartbeat_interval_s=0.01)
     # The session, not the broker's latest shot, decides what a client is
@@ -306,7 +324,7 @@ def test_fast_path_publishes_one_final_shot_without_enrichment(phones, monkeypat
     stream, ble, _emitted = phones
     for name in ("kld7_vertical", "kld7_horizontal", "camera_capture_runtime", "iwr6843_runtime"):
         monkeypatch.setattr(server_module, name, None)
-    for name in ("ball_speed_correction_enabled", "calculated_spin_enabled", "ballistics_enabled"):
+    for name in ("ball_speed_correction_enabled", "ballistics_enabled"):
         monkeypatch.setattr(server_module, name, False)
     monkeypatch.setattr(server_module, "sim_connectors", [])
     monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
@@ -336,15 +354,38 @@ def test_fast_path_publishes_one_final_shot_without_enrichment(phones, monkeypat
 
 
 @pytest.mark.parametrize(
-    ("emit_event", "skipped_reason", "expected"),
+    ("emit_event", "outcome", "reason", "awaits_late", "expected"),
     [
-        ("shot", None, None),
-        ("shot_update", None, {"status": "complete"}),
-        ("shot_update", "deadline", {"status": "skipped", "reason": "deadline"}),
-        ("shot_update", "queue_full", {"status": "skipped", "reason": "queue_full"}),
+        ("shot", "complete", None, False, (True, None)),
+        ("shot_update", "complete", None, False, (True, {"status": "complete"})),
+        # A late IWR or camera result can still arrive: not terminal.
+        ("shot_update", "partial", "enrichment_deadline", True, (False, {"status": "pending"})),
+        ("shot_update", "partial", "enrichment_deferred", True, (False, {"status": "pending"})),
+        # Nothing will follow: final, skipped with its own reason.
+        (
+            "shot_update",
+            "partial",
+            "worker_unavailable",
+            False,
+            (True, {"status": "skipped", "reason": "worker_unavailable"}),
+        ),
+        (
+            "shot_update",
+            "partial",
+            "enrichment_backlog_full",
+            False,
+            (True, {"status": "skipped", "reason": "enrichment_backlog_full"}),
+        ),
     ],
 )
-def test_final_enrichment_describes_what_happened(emit_event, skipped_reason, expected):
-    enrichment = server_module._ShotEnrichmentResult(skipped_reason=skipped_reason)
+def test_phone_shot_state_maps_the_fork_enrichment_result(
+    emit_event, outcome, reason, awaits_late, expected
+):
+    enrichment = server_module._ShotEnrichmentResult(
+        diagnostic_outcome=outcome, diagnostic_reason=reason
+    )
 
-    assert server_module._final_phone_enrichment(emit_event, enrichment) == expected
+    assert (
+        server_module._phone_shot_state(emit_event, enrichment, awaits_late_result=awaits_late)
+        == expected
+    )

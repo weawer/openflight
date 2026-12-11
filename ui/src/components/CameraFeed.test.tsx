@@ -29,22 +29,40 @@ const captureSettings: CameraCaptureSettings = {
   vertical_offset_step_px: 10,
   auto_exposure: {
     enabled: true,
-    status: 'ready',
+    status: 'ball_driven',
+    reason: 'resting_ball',
     analysis_eligible: true,
-    message: 'Impact-area exposure and contrast look good',
-    motion_blur_risk: 'low',
-    exposure_us: 500,
-    gain: 12,
-    observation: {
-      sample_available: true,
-      status: 'good',
-      median: 108,
-      contrast: 94,
-    },
+    message: "Ball-driven: Holding 294 us x gain 15.9375; the ball's peak is 0.49 of clip (target 0.55)",
+    frame_label: null,
+    exposure_us: 294,
+    gain: 15.9375,
+    blur_ceiling_us: 294,
+    sensor_limits: { exposure_min_us: 9, exposure_max_us: 8000, gain_min: 1, gain_max: 15.9375 },
+    reading: { signal_dn: 69.4, peak_fraction: 0.487, clipped_pct: 0, exposure_us: 294, gain: 15.9375 },
   },
 };
 
 describe('CameraFeed', () => {
+  it('labels the opt-in 640x200 sensor view without claiming a different mode', () => {
+    const html = renderToString(
+      <CameraFeed
+        captureSettings={{
+          ...captureSettings,
+          width: 640,
+          height: 200,
+          vertical_offset_min_px: -100,
+          vertical_offset_max_px: 100,
+        }}
+        captureSettingsError={null}
+        onUpdateCaptureSettings={vi.fn()}
+      />
+    );
+    expect(html).toContain('640 × 200 sensor window');
+    expect(html).not.toContain('real 320');
+    expect(verticalViewTargets(-60, 10, false).up).toBe(-70);
+    expect(verticalViewTargets(-80, 10, true).up).toBe(-70);
+  });
+
   it('maps view direction through the 180-degree mount rotation', () => {
     expect(verticalViewTargets(0, 10, true)).toEqual({ up: 10, down: -10 });
     expect(verticalViewTargets(0, 10, false)).toEqual({ up: -10, down: 10 });
@@ -57,20 +75,27 @@ describe('CameraFeed', () => {
 
     expect(html).toContain('camera-feed__workspace');
     expect(html).toContain('Camera setup');
-    expect(html).toContain('Automatic exposure');
-    expect(html).toContain('calibrates once at startup');
-    expect(html).not.toContain('checks every 5 seconds');
+    expect(html).toContain('Swing exposure');
+    expect(html).toContain('metered on the resting ball before every swing');
+    expect(html).not.toContain('calibrates once at startup');
     expect(html).toContain('Auto exposure');
     expect(html).toContain('camera-feed__exposure-quality');
     expect(html).toContain('Camera analysis active');
-    expect(html).toContain('Impact median');
-    expect(html).toContain('Motion blur risk');
-    expect(html).toContain('500<!-- --> µs');
+    expect(html).toContain('Ball-driven');
+    expect(html).toContain('294<!-- --> µs');
+    expect(html).toContain('15.94<!-- -->×');
+    expect(html).toContain('Blur ceiling');
+    expect(html).toContain('294 µs');
+    expect(html).toContain('69 DN · peak 0.49');
+    expect(html).toContain('the sensor&#x27;s shortest is 9 µs');
+    expect(html).not.toContain('Motion blur risk');
     expect(html).not.toContain('Environment profile');
     expect(html).not.toContain('Darker');
     expect(html).not.toContain('Brighter');
-    expect(html).toContain('Ball placement guide');
-    expect(html).toContain('50% across · 78% down');
+    expect(html).toContain('Ball box');
+    expect(html).toContain('Not set: confirm the ball in the box on the Setup tab');
+    expect(html).not.toContain('50% across · 78% down');
+    expect(html).not.toContain('camera-feed__crosshair');
     expect(html).not.toContain('type="range"');
     expect(html).not.toContain('Apply alignment guide');
     expect(html).toContain('Sensor view');
@@ -82,16 +107,17 @@ describe('CameraFeed', () => {
     expect(html).toContain('Armed');
   });
 
-  it('explains lighting failure without disabling capture', () => {
+  it('labels a too-dark ball without disabling capture', () => {
     const html = renderToString(
       <CameraFeed
         captureSettings={{
           ...captureSettings,
           auto_exposure: {
             ...captureSettings.auto_exposure!,
-            status: 'lighting_required',
+            status: 'too_dark',
             analysis_eligible: false,
-            message: 'Camera lighting is insufficient; add or redirect light toward the ball',
+            frame_label: 'too dark: add light',
+            message: 'Too dark: the ball is 6 DN above black at the blur ceiling (294 us) and the gain cap',
           },
         }}
         captureSettingsError={null}
@@ -99,9 +125,67 @@ describe('CameraFeed', () => {
       />
     );
 
-    expect(html).toContain('Lighting needed');
+    expect(html).toContain('Too dark');
+    expect(html).toContain('too dark: add light');
     expect(html).toContain('Radar fallback active');
     expect(html).toContain('Preview and raw clips continue recording');
     expect(html).toContain('Armed');
+  });
+
+  it.each([
+    ['too_bright', 'Too bright', 'too bright: shade the ball area (or an ND filter)'],
+    ['holding_no_ball', 'Holding: no ball', null],
+    ['seeded', 'Waiting for the ball', null],
+    ['searching_for_ball', 'Searching for the ball', null],
+  ] as const)('shows why the controls are what they are: %s', (status, label, frameLabel) => {
+    const html = renderToString(
+      <CameraFeed
+        captureSettings={{
+          ...captureSettings,
+          auto_exposure: {
+            ...captureSettings.auto_exposure!,
+            status,
+            frame_label: frameLabel,
+            reading: status === 'holding_no_ball' ? null : captureSettings.auto_exposure!.reading,
+          },
+        }}
+        captureSettingsError={null}
+        onUpdateCaptureSettings={vi.fn()}
+      />
+    );
+
+    expect(html).toContain(label);
+    if (frameLabel) expect(html).toContain(frameLabel);
+    if (status === 'holding_no_ball') expect(html).toContain('not seen');
+  });
+
+  it('says the ball box comes from Setup once one is confirmed', () => {
+    const html = renderToString(
+      <CameraFeed
+        captureSettings={captureSettings}
+        captureSettingsError={null}
+        onUpdateCaptureSettings={vi.fn()}
+        setup={{
+          revision: 2,
+          box: {
+            state: 'confirmed',
+            box_px: [380, 560, 900, 720],
+            ball_px: [640, 610],
+            diameter_px: 22,
+          },
+          aim: { state: 'not_set' },
+          ball_range: { state: 'not_set' },
+          net_range: { state: 'not_set' },
+          scene: { state: 'not_set' },
+          live: {},
+          unapplied: {},
+        }}
+        handed="LH"
+      />
+    );
+
+    expect(html).toContain('Ball box');
+    expect(html).toContain('Confirmed on the Setup tab');
+    expect(html).not.toContain('Not set: confirm the ball');
   });
 });

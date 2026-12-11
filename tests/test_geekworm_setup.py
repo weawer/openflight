@@ -70,10 +70,6 @@ def test_boot_configuration_replaces_the_old_overlays_in_place(tmp_path):
     )
 
 
-
-
-
-
 def test_boot_configuration_rejects_conflicting_charger_overlay(tmp_path):
     config = tmp_path / "config.txt"
     config.write_text(
@@ -105,10 +101,6 @@ def test_eeprom_configuration_replaces_and_deduplicates_power_settings(tmp_path)
     assert "POWER_OFF_ON_HALT=0" not in content
 
 
-
-
-
-
 def test_the_stock_taskbar_reads_capacity_from_1_12_and_none_is_bundled():
     # raspberrypi-ui/pplug-batt#17, packaged as wfplug-batt 1.12.
     for version in ("1.12", "1.13"):
@@ -117,8 +109,6 @@ def test_the_stock_taskbar_reads_capacity_from_1_12_and_none_is_bundled():
         assert _run_function("panel_reads_capacity", version).returncode != 0, version
     assert not (BATTERY_SCRIPTS / "packages").exists()
     assert not (BATTERY_SCRIPTS / "patches").exists()
-
-
 
 
 def test_operator_guide_links_models_and_distinguishes_batteries():
@@ -161,7 +151,7 @@ def _ups_setup_block() -> str:
     """The UPS step of scripts/setup/setup.sh, from its marker to the next step."""
     setup = MAIN_SETUP_SCRIPT.read_text(encoding="utf-8")
     start = setup.index("# --- Geekworm X1202/X1206 power telemetry ---")
-    end = setup.index("# --- Bluetooth", start)
+    end = setup.index("# --- RTC backup battery charging", start)
     return setup[start:end]
 
 

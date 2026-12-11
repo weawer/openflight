@@ -36,6 +36,7 @@ Speed limits by sample rate:
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -46,6 +47,7 @@ from typing import Callable, List, Optional
 import serial
 import serial.tools.list_ports
 
+from .ops_capture_evidence import OpsCaptureEvidence
 from .serial_latency import log_usb_serial_latency_timer
 
 # Configure logging for raw radar data
@@ -114,6 +116,43 @@ def _parse_ops_clock(response: str) -> Optional[float]:
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def _kernel_console_devices(kernel_cmdline: Optional[str] = None) -> set:
+    """Device names and paths the kernel console writes to, aliases resolved."""
+    if kernel_cmdline is None:
+        try:
+            with open("/proc/cmdline", encoding="ascii", errors="ignore") as handle:
+                kernel_cmdline = handle.read()
+        except OSError:
+            return set()
+    devices = set()
+    for token in kernel_cmdline.split():
+        if not token.startswith("console="):
+            continue
+        name = token.split("=", 1)[1].split(",", 1)[0]
+        if not name:
+            continue
+        devices.add(name)
+        real = os.path.realpath(f"/dev/{name}")
+        devices.add(real)
+        devices.add(os.path.basename(real))
+    return devices
+
+
+def parse_firmware_version(reply: str) -> Optional[str]:
+    """The version from a ``?V`` reply (a ``{"Version": ...}`` line), or None."""
+    for line in reply.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and "Version" in data:
+            return str(data["Version"])
+    return None
 
 
 class SpeedUnit(Enum):
@@ -208,8 +247,21 @@ class OPS243Radar:
     # drain must bail out loudly instead of hanging the monitor thread.
     REARM_DRAIN_TIMEOUT_S = 5.0
 
+    # A GATE edge reaches the first dump byte in ~0.08 s; no dump after this
+    # long means the board is not armed.
+    GATE_EDGE_DUMP_TIMEOUT_S = 0.3
+
+    # More markerless bytes than any CLI or clock reply: a dump that lost its start.
+    DISCARDED_DUMP_MIN_BYTES = 1024
+    DISCARDED_DUMP_QUIET_S = 0.5
+
     # Common USB identifiers for OPS243
     VENDOR_IDS = [0x0483]  # STMicroelectronics
+
+    # GPIO-header UARTs probed (with ``?V``) when no USB radar is found. Pi 5:
+    # ttyAMA0; serial0 for older Pis; ttyAMA10 is the Pi 5 debug UART.
+    GPIO_UART_PORTS = ("/dev/ttyAMA0", "/dev/serial0")
+    _DEBUG_UART_NAMES = ("ttyAMA10",)
 
     def __init__(
         self,
@@ -243,10 +295,21 @@ class OPS243Radar:
         self._magnitude_enabled = False
         self._speed_read_buffer = ""
         self._internal_speed_trigger_config = None
+        self._internal_trigger_firmware_version = None
         self._hardware_trigger_recovery_required = False
         self.last_hardware_trigger_first_byte_timestamp: Optional[float] = None
+        self.capture_evidence_callback: Optional[Callable[[dict], None]] = None
+        self.last_hardware_capture_evidence: Optional[dict] = None
+        self._hardware_arm_context: Optional[dict] = None
+        self.last_baud_negotiation: Optional[dict] = None
+        # (phase, host epoch it began); one tuple so lock-free readers never mix two phases
+        self.trigger_phase: Optional[tuple[str, float]] = None
         # Most recent OPS-clock -> host-epoch sync (see read_clock_sync).
         self.last_clock_sync: Optional[dict] = None
+        self._pre_trigger_split: tuple[Optional[int], Optional[str]] = (
+            None,
+            "not_written_this_session",
+        )
 
     @staticmethod
     def find_radar_ports() -> List[str]:
@@ -266,6 +329,68 @@ class OPS243Radar:
                 ports.append(port.device)
         return ports
 
+    @classmethod
+    def find_gpio_uart_ports(
+        cls,
+        candidates: Optional[tuple] = None,
+        kernel_cmdline: Optional[str] = None,
+    ) -> List[str]:
+        """Return the GPIO-header UARTs worth an OPS243 ``?V`` probe, in order.
+
+        Skips missing devices, duplicates, the Pi 5 debug UART, and any UART the
+        kernel console owns (a probe would type into a login prompt).
+        """
+        if candidates is None:
+            candidates = cls.GPIO_UART_PORTS
+        consoles = _kernel_console_devices(kernel_cmdline)
+        found: List[str] = []
+        seen = set()
+        for candidate in candidates:
+            if not os.path.exists(candidate):
+                continue
+            real = os.path.realpath(candidate)
+            if real in seen or os.path.basename(real) in cls._DEBUG_UART_NAMES:
+                continue
+            if real in consoles or os.path.basename(real) in consoles:
+                continue
+            seen.add(real)
+            found.append(candidate)
+        return found
+
+    def _connect_gpio_uart(self, timeout: float) -> str:
+        """Find an OPS243 on a GPIO-header UART, leaving it open and negotiated.
+
+        Raises ConnectionError, with nothing open, when no candidate answers.
+        """
+        tried = []
+        for candidate in self.find_gpio_uart_ports():
+            self.port = candidate
+            try:
+                self.negotiate_uart_baud(timeout=timeout)
+            except (ConnectionError, serial.SerialException, OSError) as exc:
+                logger.info("[OPS] No OPS243 on %s: %s", candidate, exc)
+                tried.append(f"{candidate} ({exc})")
+                self.disconnect()
+                self.port = None
+                self.last_baud_negotiation = None
+                continue
+            logger.info("[OPS] No OPS243 on USB; found one on the GPIO UART %s", candidate)
+            return candidate
+
+        if tried:
+            uart = "or on the GPIO UART (" + "; ".join(tried) + ")"
+        else:
+            uart = (
+                "and no GPIO UART was available to probe "
+                f"({', '.join(self.GPIO_UART_PORTS)} missing or in use by the console)"
+            )
+        raise ConnectionError(
+            f"No OPS243 radar found on USB {uart}. If it is wired to the Pi GPIO "
+            "UART (J3 pins 6/7), enable UART0 and check the wiring, or pass the "
+            "serial port explicitly via your command's port option "
+            "(e.g. /dev/ttyAMA0)."
+        )
+
     def connect(self, timeout: float = DEFAULT_TIMEOUT) -> bool:
         """
         Connect to the radar sensor.
@@ -275,27 +400,29 @@ class OPS243Radar:
         unknown at connect time (19,200 from the factory, or whatever a
         previous session left in flash).
 
+        With no port given, a USB radar is preferred, then the first GPIO-header
+        UART that answers ``?V``.
+
         Args:
             timeout: Serial read timeout in seconds
 
         Returns:
             True if connection successful
         """
+        probed_uart = False
         if self.port is None:
             ports = self.find_radar_ports()
-            if not ports:
-                raise ConnectionError(
-                    "No OPS243 radar found on USB. If it is wired to the Pi GPIO "
-                    "UART (J3 pins 6/7), pass the serial port explicitly via "
-                    "your command's port option (e.g. /dev/ttyAMA0) — a raw "
-                    "UART has no USB descriptors to auto-detect."
-                )
-            self.port = ports[0]
+            if ports:
+                self.port = ports[0]
+            else:
+                self._connect_gpio_uart(timeout)
+                probed_uart = True
 
         try:
-            self._open_serial(self.baud, timeout)
-            if self._should_negotiate_baud():
-                self.negotiate_uart_baud(timeout=timeout)
+            if not probed_uart:
+                self._open_serial(self.baud, timeout)
+                if self._should_negotiate_baud():
+                    self.negotiate_uart_baud(timeout=timeout)
             self._log_transport()
             # Drain any in-progress dump (e.g. radar triggered while no software was running).
             # Opening the port unblocks the radar's UART TX, so we read until silence.
@@ -380,6 +507,13 @@ class OPS243Radar:
         Returns the negotiated baud, also left on ``self.baud``.
         """
         order = [self.uart_baud] + [b for b in self.BAUD_PROBE_ORDER if b != self.uart_baud]
+        record = {
+            "found_baud": None,
+            "target_baud": self.uart_baud,
+            "switch_command": None,
+            "final_baud": None,
+        }
+        self.last_baud_negotiation = record
 
         found = None
         for candidate in order:
@@ -401,8 +535,10 @@ class OPS243Radar:
                 "serial console is disabled on this port."
             )
 
+        record["found_baud"] = found
         if found != self.uart_baud:
             self._raise_uart_baud(found, self.uart_baud, timeout)
+        record["final_baud"] = self.baud
 
         return self.baud
 
@@ -424,6 +560,8 @@ class OPS243Radar:
             return
 
         logger.info("[OPS] Switching UART %d -> %d baud (%s)", current, target, command)
+        if getattr(self, "last_baud_negotiation", None) is not None:
+            self.last_baud_negotiation["switch_command"] = command
         self.serial.write(command.encode("ascii"))
         self.serial.flush()
         time.sleep(0.2)
@@ -453,18 +591,7 @@ class OPS243Radar:
         except (serial.SerialException, OSError) as exc:
             logger.debug("[OPS] Probe write failed at %d baud: %s", self.baud, exc)
             return None
-
-        for line in response.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(data, dict) and "Version" in data:
-                return str(data["Version"])
-        return None
+        return parse_firmware_version(response)
 
     def disconnect(self):
         """Disconnect from the radar sensor."""
@@ -656,8 +783,7 @@ class OPS243Radar:
                 # mid-dump). Abandon the sync; the caller falls back to
                 # first-byte timing. Retrying writes would only re-block.
                 logger.warning(
-                    "[OPS] Clock sync C? write timed out — port jammed, "
-                    "abandoning clock sync"
+                    "[OPS] Clock sync C? write timed out — port jammed, abandoning clock sync"
                 )
                 return False
             buf = ""
@@ -1306,8 +1432,12 @@ class OPS243Radar:
 
         # Step 5: Set trigger split - requires \r
         pre_trigger_segments = max(0, min(32, pre_trigger_segments))
-        self.serial.write(f"S#{pre_trigger_segments}\r".encode())
-        self.serial.flush()
+
+        def write_split():
+            self.serial.write(f"S#{pre_trigger_segments}\r".encode())
+            self.serial.flush()
+
+        self._write_pre_trigger_split(pre_trigger_segments, write_split)
         time.sleep(0.15)
         logger.debug("[OPS] S#%d: pre-trigger segments", pre_trigger_segments)
 
@@ -1546,8 +1676,50 @@ class OPS243Radar:
         dump_grace: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         on_first_byte: Optional[Callable[[], None]] = None,
-        discard_pending_input: bool = True,
-        detect_orphaned_dump: bool = False,
+        gate_edge_time: Optional[Callable[[], Optional[float]]] = None,
+        *,
+        software_trigger_event: Optional[threading.Event] = None,
+    ) -> str:
+        """Read one dump; an optional per-attempt event requests S! on this reader."""
+        evidence = OpsCaptureEvidence(getattr(self, "_hardware_arm_context", None))
+        self.last_hardware_capture_evidence = None
+        error = None
+        try:
+            return self._read_hardware_trigger(
+                timeout,
+                dump_grace,
+                cancel_event,
+                on_first_byte,
+                gate_edge_time,
+                evidence=evidence,
+                software_trigger_event=software_trigger_event,
+            )
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            row = evidence.finish(
+                "error" if error else getattr(self, "last_hardware_trigger_outcome", "unknown"),
+                error,
+            )
+            self.last_hardware_capture_evidence = row
+            callback = getattr(self, "capture_evidence_callback", None)
+            if callback is not None:
+                try:
+                    callback(row)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    logger.warning("[OPS] Capture evidence logging failed", exc_info=True)
+
+    def _read_hardware_trigger(
+        self,
+        timeout: float = 30.0,
+        dump_grace: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_first_byte: Optional[Callable[[], None]] = None,
+        gate_edge_time: Optional[Callable[[], Optional[float]]] = None,
+        *,
+        evidence: OpsCaptureEvidence,
+        software_trigger_event: Optional[threading.Event] = None,
     ) -> str:
         """
         Wait for hardware trigger to fire and read the buffer dump.
@@ -1566,17 +1738,19 @@ class OPS243Radar:
             cancel_event: Stops an idle wait promptly during shutdown. Once a
                 dump has started, it is allowed to finish normally.
             on_first_byte: Called once when a hardware-triggered dump begins.
-            discard_pending_input: Clear the input buffer before waiting. The
-                internal trigger passes False: the board may already be
-                dumping when the wait starts, and pre-marker output is skipped
-                below anyway.
-            detect_orphaned_dump: Return early, with
-                ``last_hardware_trigger_orphaned_dump`` set, when a ``Q`` array
-                arrives before any capture marker. That is the tail of a dump
-                whose head was discarded; the board goes idle after it.
+            gate_edge_time: Returns the host epoch of the latest BCM17 GATE edge,
+                or None. An edge with no dump within GATE_EDGE_DUMP_TIMEOUT_S
+                ends the wait so the caller can re-arm.
+            software_trigger_event: Fresh event owned by this attempt. Requests
+                one S! from this reader, without clearing input or re-arming.
+                Command bounds are host observations, not device trigger times.
+
+        Serial input is never cleared here: a dump can already be arriving.
 
         Returns:
-            Raw response string containing JSON lines, or empty string on timeout
+            Raw response string containing JSON lines, or empty string on timeout.
+            ``last_hardware_trigger_outcome`` says why: "capture", "timeout",
+            "cancelled", "missed_edge" or "discarded_dump".
         """
         if not self.serial or not self.serial.is_open:
             raise ConnectionError("Not connected to radar")
@@ -1584,113 +1758,232 @@ class OPS243Radar:
         if dump_grace is None:
             dump_grace = self.transfer_budget_s(floor=8.0)
 
-        self.last_hardware_trigger_orphaned_dump = False
-        if discard_pending_input:
-            self.serial.reset_input_buffer()
+        # No flush: a dump started during the re-arm may already be buffered.
 
         response_lines = []
         idle_bytes = bytearray()
         capture_markers = (b'{"sample_time"', b'{"trigger_time"')
+        request_blockers = (*capture_markers, b'{"trigger_velocity_detected"', b'{"I"', b'{"Q"')
         start_time = time.time()
         deadline = start_time + timeout
         last_data_time = None
         bytes_received = 0
+        discarded_bytes = 0
+        last_discard_time = None
+        outcome = "timeout"
         self.last_hardware_trigger_first_byte_timestamp = None
+        self.last_hardware_trigger_missed_edge_timestamp = None
+        self.last_hardware_trigger_dump_pending_at_start = None
         recovery_required = bool(getattr(self, "_hardware_trigger_recovery_required", False))
         capture_started = False
-        orphan_last_data_time = None
+        saw_orphan_marker = False
+        saw_velocity_notice = False
         if recovery_required:
             logger.info(
                 "[OPS] Re-arm recovery: discarding trailing output until a fresh capture starts"
             )
+        previous_phase = getattr(self, "trigger_phase", None)
+        unconfirmed = recovery_required or (
+            previous_phase is not None and previous_phase[0] == "rearming"
+        )
+        self._set_trigger_phase("rearming" if unconfirmed else "armed")
 
+        pending_at_start = self.serial.in_waiting
         while time.time() < deadline:
             waiting = self.serial.in_waiting
             if waiting:
                 chunk = self.serial.read(waiting)
                 first_byte_timestamp = None
                 if not capture_started:
+                    evidence.prefix_read(chunk)
                     idle_bytes.extend(chunk)
+                    saw_velocity_notice |= b'"trigger_velocity_detected"' in idle_bytes
+                    saw_orphan_marker |= (
+                        software_trigger_event is not None and b'{"I"' in idle_bytes
+                    )
                     marker_offsets = [idle_bytes.find(marker) for marker in capture_markers]
                     marker_offsets = [offset for offset in marker_offsets if offset >= 0]
                     if not marker_offsets:
-                        if detect_orphaned_dump and (
-                            orphan_last_data_time is not None or _ORPHANED_DUMP_MARKER in idle_bytes
-                        ):
-                            orphan_last_data_time = time.time()
+                        if _ORPHANED_DUMP_MARKER in idle_bytes:
+                            saw_orphan_marker = True
                         # Preserve enough trailing bytes to recognize a marker split
                         # across reads, while discarding unsolicited CLI/clock noise.
-                        max_marker = max(len(marker) for marker in capture_markers)
+                        max_marker = max(
+                            len(marker)
+                            for marker in (
+                                request_blockers
+                                if software_trigger_event is not None
+                                else capture_markers
+                            )
+                        )
                         if len(idle_bytes) > max_marker:
+                            discarded_bytes += len(idle_bytes) - max_marker
                             del idle_bytes[:-max_marker]
-                        time.sleep(0.01)
-                        continue
-                    capture_start = min(marker_offsets)
-                    chunk = bytes(idle_bytes[capture_start:])
-                    idle_bytes.clear()
-                    capture_started = True
-                    if recovery_required:
-                        self._hardware_trigger_recovery_required = False
-                        logger.info("[OPS] Re-arm recovery: fresh capture boundary found")
-                    first_byte_timestamp = time.time()
+                        last_discard_time = time.time()
+                    else:
+                        capture_start = min(marker_offsets)
+                        marker_offset = discarded_bytes + capture_start
+                        evidence.marker(marker_offset)
+                        discarded_bytes += capture_start
+                        chunk = bytes(idle_bytes[capture_start:])
+                        idle_bytes.clear()
+                        capture_started = True
+                        self._set_trigger_phase("dumping")
+                        if recovery_required:
+                            self._hardware_trigger_recovery_required = False
+                            logger.info("[OPS] Re-arm recovery: fresh capture boundary found")
+                        if marker_offset < pending_at_start:
+                            # its first byte arrived before this wait, so the time below is late
+                            logger.info(
+                                "[OPS] Hardware trigger: dump was already arriving when the wait "
+                                "began (%d bytes); an edge raced the re-arm",
+                                pending_at_start,
+                            )
+                            self.last_hardware_trigger_dump_pending_at_start = {
+                                "pending_bytes": pending_at_start,
+                                "marker_offset": marker_offset,
+                            }
+                        first_byte_timestamp = time.time()
+                if capture_started:
+                    evidence.dump_chunk(chunk)
+                    response_lines.append(chunk.decode("ascii", errors="ignore"))
+                    bytes_received += len(chunk)
+                    if first_byte_timestamp is not None:
+                        last_data_time = first_byte_timestamp
+                        self.last_hardware_trigger_first_byte_timestamp = last_data_time
+                        if on_first_byte is not None:
+                            try:
+                                on_first_byte()
+                            except Exception:
+                                logger.warning("[OPS] First-byte callback failed", exc_info=True)
+                        # The trigger fired — the dump is now in flight. Extend
+                        # the deadline so a late trigger gets its full dump.
+                        deadline = max(deadline, last_data_time + dump_grace)
+                        logger.debug(
+                            "[OPS] Hardware trigger: first byte after %.1fs",
+                            last_data_time - start_time,
+                        )
+                    else:
+                        last_data_time = time.time()
 
-                response_lines.append(chunk.decode("ascii", errors="ignore"))
-                bytes_received += len(chunk)
-                if first_byte_timestamp is not None:
-                    last_data_time = first_byte_timestamp
-                    self.last_hardware_trigger_first_byte_timestamp = last_data_time
-                    if on_first_byte is not None:
-                        try:
-                            on_first_byte()
-                        except Exception:
-                            logger.warning("[OPS] First-byte callback failed", exc_info=True)
-                    # The trigger fired — the dump is now in flight. Extend
-                    # the deadline so a late trigger gets its full dump.
-                    deadline = max(deadline, last_data_time + dump_grace)
-                    logger.debug(
-                        "[OPS] Hardware trigger: first byte after %.1fs",
-                        last_data_time - start_time,
-                    )
-                else:
-                    last_data_time = time.time()
+                    # Check if we have complete I/Q data
+                    full_response = "".join(response_lines)
+                    if '"Q"' in full_response:
+                        q_idx = full_response.rfind('"Q"')
+                        remaining = full_response[q_idx:]
+                        if "]}" in remaining or (
+                            remaining.rstrip().endswith("]")
+                            and remaining.count("[") == remaining.count("]")
+                        ):
+                            break
 
-                # Check if we have complete I/Q data
-                full_response = "".join(response_lines)
-                if '"Q"' in full_response:
-                    q_idx = full_response.rfind('"Q"')
-                    remaining = full_response[q_idx:]
-                    if "]}" in remaining or (
-                        remaining.rstrip().endswith("]")
-                        and remaining.count("[") == remaining.count("]")
-                    ):
-                        break
-
-                time.sleep(0.01)
-            else:
-                if cancel_event is not None and cancel_event.is_set() and last_data_time is None:
+                    time.sleep(0.01)
+            if not waiting or not capture_started:
+                if (
+                    cancel_event is not None
+                    and cancel_event.is_set()
+                    and last_data_time is None
+                    and evidence.software_trigger_command is None
+                ):
                     logger.info("[OPS] Hardware trigger wait cancelled before capture")
-                    break
-                # Let the orphaned tail finish so the re-arm drain sees a quiet line.
-                if orphan_last_data_time and (time.time() - orphan_last_data_time) > 0.5:
-                    self.last_hardware_trigger_orphaned_dump = True
-                    logger.warning(
-                        "[OPS] Hardware trigger: received the tail of a dump whose start "
-                        "was discarded; the board is idle until re-armed"
-                    )
+                    outcome = "cancelled"
                     break
                 # If we've started receiving data, use shorter timeout
                 if last_data_time and (time.time() - last_data_time) > 0.5:
                     full_response = "".join(response_lines)
                     if '"Q"' in full_response:
                         break
-                time.sleep(0.02)
+                if not capture_started:
+                    now = time.time()
+                    # a dump that lost its start leaves the board idle: once the
+                    # line is quiet, end the wait so the caller re-arms
+                    if (
+                        (saw_orphan_marker or discarded_bytes >= self.DISCARDED_DUMP_MIN_BYTES)
+                        and last_discard_time is not None
+                        and now - last_discard_time > self.DISCARDED_DUMP_QUIET_S
+                    ):
+                        outcome = "discarded_dump"
+                        break
+                    edge_time = gate_edge_time() if gate_edge_time is not None else None
+                    if (
+                        edge_time is not None
+                        and edge_time >= start_time
+                        and now - edge_time > self.GATE_EDGE_DUMP_TIMEOUT_S
+                    ):
+                        self.last_hardware_trigger_missed_edge_timestamp = edge_time
+                        outcome = "missed_edge"
+                        break
+                    partial_marker = software_trigger_event is not None and any(
+                        marker.startswith(bytes(idle_bytes[-length:]))
+                        for marker in request_blockers
+                        for length in range(1, min(len(marker), len(idle_bytes)) + 1)
+                    )
+                    if (
+                        software_trigger_event is not None
+                        and software_trigger_event.is_set()
+                        and now < deadline
+                        and evidence.software_trigger_command is None
+                        and not (partial_marker or saw_orphan_marker or saw_velocity_notice)
+                        and not recovery_required
+                        and discarded_bytes < self.DISCARDED_DUMP_MIN_BYTES
+                    ):
+                        command = {
+                            "started_mono_ns": time.monotonic_ns(),
+                            "write_return_mono_ns": None,
+                            "flush_return_mono_ns": None,
+                            "bytes_written": None,
+                            "error": None,
+                        }
+                        evidence.software_trigger_command = command
+                        try:
+                            command["bytes_written"] = self.serial.write(b"S!\r")
+                            command["write_return_mono_ns"] = time.monotonic_ns()
+                            if command["bytes_written"] != 3:
+                                raise serial.SerialException(
+                                    "incomplete OPS software trigger write"
+                                )
+                            self.serial.flush()
+                            command["flush_return_mono_ns"] = time.monotonic_ns()
+                        except BaseException as exc:
+                            command["error"] = type(exc).__name__
+                            raise
+                        deadline = max(deadline, time.time() + dump_grace)
+                idle_wait = 0.01 if waiting else 0.02
+                if software_trigger_event is not None and not software_trigger_event.is_set():
+                    software_trigger_event.wait(idle_wait)
+                else:
+                    time.sleep(idle_wait)
 
         full_response = "".join(response_lines) if capture_started else ""
+        if not capture_started:
+            discarded_bytes += len(idle_bytes)
+        elif outcome == "timeout":
+            outcome = "capture"
+        self.last_hardware_trigger_outcome = outcome
+        self.last_hardware_trigger_discarded_bytes = discarded_bytes
+        self._set_trigger_phase("stopped" if outcome == "cancelled" else "draining")
 
-        if not full_response and not self.last_hardware_trigger_orphaned_dump:
-            # The trigger strategy reports the timeout itself. An orphaned dump
-            # was already warned about above.
-            logger.debug("[OPS] Hardware trigger: no data received within %.0fs", timeout)
+        if outcome == "discarded_dump":
+            logger.warning(
+                "[OPS] Hardware trigger: discarded %d bytes with no capture marker "
+                "(a dump lost its start); the board needs a re-arm",
+                discarded_bytes,
+            )
+        elif outcome == "missed_edge":
+            logger.warning(
+                "[OPS] Hardware trigger: GATE edge at %.3f produced no dump within %.1fs; "
+                "the board needs a re-arm",
+                self.last_hardware_trigger_missed_edge_timestamp,
+                self.GATE_EDGE_DUMP_TIMEOUT_S,
+            )
+        elif not full_response:
+            # The trigger strategy reports the timeout itself, at the level its
+            # source warrants; this copy is only for driver-level debugging.
+            logger.debug(
+                "[OPS] Hardware trigger: no data received within %.0fs (%d bytes discarded)",
+                timeout,
+                discarded_bytes,
+            )
         else:
             logger.info(
                 "[OPS] Hardware trigger: %d bytes in %.1fs",
@@ -1717,6 +2010,8 @@ class OPS243Radar:
         """
         if not self.serial or not self.serial.is_open:
             raise ConnectionError("Not connected to radar")
+        self._set_trigger_phase("rearming")
+        self._hardware_arm_context = None
 
         # Drain the serial buffer until no new bytes arrive for 200ms.
         # A full I/Q dump is ~41KB at 57600 baud (~7s). If the previous
@@ -1760,7 +2055,14 @@ class OPS243Radar:
             )
 
         pre_trigger_segments = max(0, min(32, pre_trigger_segments))
-        try:
+
+        def write_rearm_commands():
+            self._hardware_arm_context = {
+                "command_started_mono_ns": time.monotonic_ns(),
+                "command_completed_mono_ns": None,
+                "pre_trigger_segments": pre_trigger_segments,
+                "error": "arm_commands_incomplete",
+            }
             # Restart sampling
             self.serial.write(b"PA")
             self.serial.flush()
@@ -1775,6 +2077,9 @@ class OPS243Radar:
             self.serial.write(b"PA")
             self.serial.flush()
             time.sleep(0.15)
+
+        try:
+            self._write_pre_trigger_split(pre_trigger_segments, write_rearm_commands)
         except serial.SerialTimeoutException:
             # Radar not servicing commands (likely mid-dump from an
             # immediate re-trigger). Don't hang the capture thread — the
@@ -1784,19 +2089,29 @@ class OPS243Radar:
                 "[OPS] Re-arm write timed out — radar busy (mid-dump?); "
                 "re-arm will be retried after the next capture cycle"
             )
+            self._pre_trigger_split = (None, "rearm_write_timed_out")
             return
 
-        self.serial.reset_input_buffer()
+        # No flush: an edge after the first PA may already have started a dump.
+        self._hardware_arm_context.update(command_completed_mono_ns=time.monotonic_ns(), error=None)
+        self._set_trigger_phase("rearmed")
         logger.info("[OPS] Rolling buffer re-armed (S#%d)", pre_trigger_segments)
+
+    def _write_pre_trigger_split(self, segments: int, write: Callable[[], object]) -> None:
+        """Run one S# write and record the split once it returns (there is no readback)."""
+        self._pre_trigger_split = (None, "split_write_incomplete")
+        write()
+        self._pre_trigger_split = (segments, None)
+
+    def _set_trigger_phase(self, phase: str) -> None:
+        self.trigger_phase = (phase, time.time())
 
     def _drain_rearm_serial(self, quiet_period: float = 0.2):
         """Drain any tail bytes before changing the board mode.
 
-        The internal trigger returns a complete I/Q dump without an ``S!``
-        command.  A few firmware versions can still have a short tail in the
-        UART buffer when the Q array is complete, so PA must wait for a quiet
-        gap before it is sent.  The wait is bounded by the same dump budget
-        used by the ordinary re-arm path.
+        Internal triggering returns a complete I/Q dump without an ``S!``
+        command. A short UART tail can still be present when the Q array is
+        complete, so PA waits for a bounded quiet gap.
         """
         if not self.serial or not self.serial.is_open:
             raise ConnectionError("Not connected to radar")
@@ -1836,13 +2151,11 @@ class OPS243Radar:
         trigger_magnitude: int = 25,
         sample_rate_ksps: int = 30,
     ):
-        """Configure the OPS243's internal speed-triggered rolling buffer.
+        """Configure the OPS243's native speed-triggered rolling buffer.
 
-        The board owns the trigger edge in this mode.  ``ST`` arms the
-        internal speed threshold, ``GC`` enters rolling-buffer mode, and the
-        detector settings are restored after GC because the firmware resets
-        them when changing modes.  This path intentionally does not enable
-        the optional SZ board-processing stream.
+        The board owns the trigger in this mode. GC enters rolling-buffer mode
+        and resets detector settings, so every detector setting is restored
+        while a temporary high outbound threshold prevents startup captures.
         """
         if not self.serial or not self.serial.is_open:
             raise ConnectionError("Not connected to radar")
@@ -1850,25 +2163,24 @@ class OPS243Radar:
         threshold = float(trigger_threshold_mph)
         if not math.isfinite(threshold) or threshold < 0:
             raise ValueError("Trigger threshold must be non-negative")
-        if not isinstance(pre_trigger_segments, int):
-            raise ValueError("Pre-trigger segments must be an integer")
+        if not isinstance(pre_trigger_segments, int) or not 0 <= pre_trigger_segments <= 32:
+            raise ValueError("Pre-trigger segments must be an integer from 0 to 32")
         if not isinstance(trigger_magnitude, int) or not 1 <= trigger_magnitude <= 2000:
             raise ValueError("Trigger magnitude must be between 1 and 2000")
         if sample_rate_ksps != 30:
             raise ValueError("Internal speed trigger requires a 30 ksps sample rate")
 
-        self.validate_internal_trigger_firmware()
+        firmware_version = self.validate_internal_trigger_firmware()
+        self._internal_trigger_firmware_version = firmware_version
 
-        pre_trigger_segments = max(0, min(32, pre_trigger_segments))
         signed_threshold = self._format_internal_trigger_threshold(threshold)
         guard_threshold = self.INTERNAL_TRIGGER_GUARD_THRESHOLD
         self._speed_read_buffer = ""
         self.serial.reset_input_buffer()
         self._hardware_trigger_recovery_required = False
 
-        # Keep the board from starting a dump while GC and the detector
-        # settings are being restored. GC resets the trigger settings, so the
-        # guard is sent on both sides of the mode transition.
+        # GC resets the detector settings. Guard both sides of that transition
+        # so retained settings cannot trigger a dump during restoration.
         self._send_command("PI")
         self._send_internal_trigger_threshold(guard_threshold)
         time.sleep(0.1)
@@ -1898,7 +2210,7 @@ class OPS243Radar:
         )
 
     def _restore_internal_speed_trigger_settings(self):
-        """Restore detector settings cleared by the last GC command."""
+        """Restore all detector settings cleared by the last GC command."""
         if self._internal_speed_trigger_config is None:
             raise RuntimeError("Internal speed trigger has not been configured")
 
@@ -1910,8 +2222,8 @@ class OPS243Radar:
 
         self.set_sample_rate(sample_rate_ksps * 1000)
         self.set_units(SpeedUnit.MPH)
-        # The first guard is valid in either unit system. Once MPH is explicit,
-        # raise it near the 30 ksps ceiling while the remaining writes run.
+        # Once MPH is explicit, raise the temporary guard near the 30 ksps
+        # ceiling while the remaining writes run.
         self._send_internal_trigger_threshold(self.INTERNAL_TRIGGER_MPH_GUARD_THRESHOLD)
         self.set_transmit_power(0)
         self.set_buffer_size(128)
@@ -1921,14 +2233,22 @@ class OPS243Radar:
         self.enable_json_output(True)
         self.enable_magnitude_report(True)
         self._send_command("W0")
-        self._send_command(f"S#{pre_trigger_segments}")
+        self._write_pre_trigger_split(
+            pre_trigger_segments, lambda: self._send_command(f"S#{pre_trigger_segments}")
+        )
 
-        # Keep the threshold guarded until every other setting is restored.
-        # ST/SM require a terminating carriage return and are deliberately
-        # sent after MPH is restored so the threshold is interpreted in mph.
+        # Restore the requested trigger only after every other setting. ST and
+        # SM require explicit carriage returns on this firmware path.
         self.serial.write(f"SM{trigger_magnitude}\r".encode("ascii"))
+        self._hardware_arm_context = {
+            "command_started_mono_ns": time.monotonic_ns(),
+            "command_completed_mono_ns": None,
+            "pre_trigger_segments": pre_trigger_segments,
+            "error": "arm_commands_incomplete",
+        }
         self.serial.write(f"ST{signed_threshold}\r".encode("ascii"))
         self.serial.flush()
+        self._hardware_arm_context.update(command_completed_mono_ns=time.monotonic_ns(), error=None)
         time.sleep(0.1)
 
     def rearm_internal_speed_trigger(self, sample_rate_ksps: int = 30) -> bool:
@@ -1951,13 +2271,24 @@ class OPS243Radar:
             raise ValueError("Internal speed trigger requires a 30 ksps sample rate")
         if self._internal_speed_trigger_config is None:
             raise RuntimeError("Internal speed trigger has not been configured")
+        self._set_trigger_phase("rearming")
+        self._hardware_arm_context = None
 
         try:
             # The board is idle until PA, so clearing the dump tail here is safe.
             self._drain_rearm_serial()
             self.serial.reset_input_buffer()
+            self._hardware_arm_context = {
+                "command_started_mono_ns": time.monotonic_ns(),
+                "command_completed_mono_ns": None,
+                "pre_trigger_segments": self._internal_speed_trigger_config[1],
+                "error": "arm_commands_incomplete",
+            }
             self.serial.write(b"PA")
             self.serial.flush()
+            self._hardware_arm_context.update(
+                command_completed_mono_ns=time.monotonic_ns(), error=None
+            )
         except serial.SerialTimeoutException as error:
             self._hardware_trigger_recovery_required = True
             logger.warning(
@@ -1968,6 +2299,8 @@ class OPS243Radar:
             return False
 
         time.sleep((4096 / (sample_rate_ksps * 1000)) + 0.05)
+        self._hardware_trigger_recovery_required = False
+        self._set_trigger_phase("rearmed")
         logger.info("[OPS] Internal speed trigger re-armed (PA)")
         return True
 
@@ -2195,7 +2528,7 @@ class OPS243Radar:
         time.sleep(0.02)  # Brief delay for mode switch
 
         # S#0 = no pre-trigger history, only capture new samples
-        self._send_command("S#0")
+        self._write_pre_trigger_split(0, lambda: self._send_command("S#0"))
         time.sleep(0.02)
 
         # 30ksps sample rate (GC may reset to default)

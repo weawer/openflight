@@ -1,0 +1,30 @@
+{
+ "focal_px": 466.6667,
+ "image_width": 320,
+ "image_height": 200,
+ "boresight_pitch_deg": 0.0,
+ "ops_offset_mm": [
+  -85.0,
+  47.0,
+  -20.0
+ ],
+ "iwr_offset_mm": [
+  0.0,
+  50.6,
+  -22.3
+ ],
+ "mic_offset_mm": [
+  -80.0,
+  0.0,
+  0.0
+ ],
+ "provenance": "v3 mix-and-match enclosure (open-flight/openflight-enclosure PR #9; parts Front-Camera-Sound-Detector, Front-Radar, Screen-1024x600, Shell-x12-a1 dc-jack, Feet-Adjustable, x1209 Pi adapter), as built and measured 2026-09-22 on the OpenFlight Pi 5 unit. Offsets supplied in an (X lateral, Y forward, Z up) frame relative to the camera and converted to camera image axes (+x image-right = target-right, +y down, +z forward from the lens front vertex): reported X was the observer's right while FACING the enclosure from the front, i.e. target-LEFT, so mic and OPS x are negated. iwr_offset is the centre of the 4-RX antenna row. Camera boresight level (0 deg); IWR and OPS share a mount aimed 10 deg up; shell stands level so housing_tilt is 0 and the LIS3DH, lying flat on the shell floor parallel to the base, should read 0 pitch and 0 roll when correctly placed. focal_px is the nominal 2.8 mm lens over the 2x-decimated 6.0 um effective pitch for the 320x200 mode and is PENDING checkerboard calibration; principal point and distortion uncalibrated. lens_height_above_floor_mm is at the default Feet-Adjustable extension and moves with the feet. Derived RX-row height above floor = 44.4 mm: re-measured 2026-09-30, straight up from the hitting surface, at the receive column's bottom edge (RX1) 40.2 mm, its middle 44.3 mm and its top edge (RX4) 48.6 mm; the layout predicts an 8.8 mm span (measured 8.4), and fitting all three gives 44.4 mm. The lens is 93 mm above the ground the enclosure stands on (owner's tape, 2026-11-01, enclosure on bare concrete; the earlier 95 was a tape error), so the RX row sits 50.6 mm below the lens and 42.4 mm above the ground. The RX-row centre is 22.3 mm behind the front of the 6 mm lens (owner's tape, 2026-11-02, measured from the lens front to the middle of the receive column; the 22 Sept figure of 30 was an estimate). The OPS and mic forward offsets are still the 22 Sept estimates. It was 44 mm below (51 mm up) from 22 Sept; earlier readings on 30 Sept (a 49 mm middle, then ends of 41.8 and 50.0 mm) were superseded by this set. Does NOT describe session 20260825_181734 (a different, unmeasured enclosure) or the v42 design. On this unit the LIS3DH's +Y arrow points to the BACK of the enclosure (checked 2026-09-23; the camera, the tape and the inclinometer agreed on a 3.3 deg tilt with opposite signs), so lis3dh_mount_yaw_deg is 180: X and Y read reversed until the board is turned round. The IWR board is turned +90 deg from its ECAD frame (USB port top right, RX antennas on the left, looking at the front), as reported 2026-09-29.",
+ "lens_height_above_floor_mm": 93.0,
+ "iwr_boresight_pitch_deg": 10.0,
+ "iwr_board_rotation_deg": 90.0,
+ "ops_boresight_pitch_deg": 10.0,
+ "housing_tilt_deg": 0.0,
+ "lis3dh_mount_pitch_deg": 0.0,
+ "lis3dh_mount_roll_deg": 0.0,
+ "lis3dh_mount_yaw_deg": 180.0
+}

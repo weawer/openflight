@@ -48,11 +48,14 @@ def _reference_windows(processor, capture, step_size):
     """Per-window path the batched iterator replaced: _process_block per slice."""
     i_data = np.asarray(capture.i_samples)
     q_data = np.asarray(capture.q_samples)
+    quality = processor.capture_quality(capture)
     start = 0
     while start + processor.WINDOW_SIZE <= len(i_data):
-        peaks = processor._process_block(
-            i_data[start : start + processor.WINDOW_SIZE],
-            q_data[start : start + processor.WINDOW_SIZE],
+        end = start + processor.WINDOW_SIZE
+        peaks = (
+            processor._process_block(i_data[start:end], q_data[start:end])
+            if quality.supports_window(start, end)
+            else []
         )
         yield start, peaks
         start += step_size

@@ -9,7 +9,7 @@ until power, ports, firmware, config, and geometry are verified.
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| `no IWR6843 CLI found` | Wrong USB interface, board still in flash mode, missing functional RESET, stale serial owner, or unstable power | Set functional switches, press RESET, verify interface `00`, stop serial processes, then retry with explicit `--iwr6843-port` |
+| `no IWR6843 CLI found` | Wrong USB interface, board still in flash mode, missing functional RESET, stale serial owner, or unstable power | Read the `Probes:` list: `no reply to help` means the firmware stayed silent (reset, flash mode or power); `bytes without the CLI help` means something else is streaming (often an abandoned dump: wait, then retry); `could not open` names the OS error. Set functional switches, press RESET, verify Enhanced/UARTA interface `00`, stop serial processes, then retry with explicit `--iwr6843-port` |
 | `GPIO busy` | Another kiosk, calibration, or shot-test process owns BCM17 | Stop the old process; use `pgrep -af` and `sudo fuser -v /dev/gpiochip*` to locate it |
 | `captureFormat` or `phaseCaptureCfg` rejected | Older firmware is flashed | Flash the configurable release, reset in functional mode, and retry with the default profile |
 | Bootloader probe returns no response | Wrong CP2105 port or RESET occurred before the script opened UART | Use Enhanced/UARTA, rerun the probe, type `READY`, then RESET only when prompted |

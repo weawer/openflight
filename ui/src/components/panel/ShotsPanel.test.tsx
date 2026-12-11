@@ -83,6 +83,15 @@ describe('ShotsPanel', () => {
     }
   });
 
+  it('shows the reported carry, and no value for a fusion carry that is not measured', () => {
+    const measured = render([makeShot({ carry_status: 'measured', carry_spin_adjusted: 236 })]);
+    const notMeasured = render([makeShot({ carry_status: 'not_measured', estimated_carry_yards: 210 })]);
+
+    expect(measured).toContain('>236<');
+    expect(measured).not.toContain('>210<');
+    expect(notMeasured).not.toContain('>210<');
+  });
+
   it('numbers rows newest-first', () => {
     const html = render([makeShot({ timestamp: 'a' }), makeShot({ timestamp: 'b' }), makeShot({ timestamp: 'c' })]);
     const indexes = [...html.matchAll(/shots-panel__index">(\d+)</g)].map((m) => m[1]);
@@ -91,7 +100,8 @@ describe('ShotsPanel', () => {
   });
 
   it('renders each metric column for a ball-strike shot', () => {
-    const html = render([makeShot()]);
+    // the simulated carry; the ball-speed table is never shown (owner decision 1)
+    const html = render([makeShot({ carry_spin_adjusted: 210, carry_status: 'calculated' })]);
 
     expect(html).toContain('>92.0<');
     expect(html).toContain('>68.0<');
@@ -188,5 +198,12 @@ describe('ShotsPanel', () => {
   it('paints the list on the same surface as the header', () => {
     expect(render([makeShot()])).toContain('panel shots-panel');
     expect(css).toMatch(/\.panel\.shots-panel \{[^}]*background: var\(--color-surface\)/);
+  });
+
+  it('lists a shot whose ball speed and carry the server nulled, without crashing', () => {
+    const html = render([makeShot({ ball_speed_mph: null, estimated_carry_yards: null })]);
+
+    expect(html).toContain('—');
+    expect(html).not.toContain('NaN');
   });
 });

@@ -17,6 +17,9 @@ is accurate, and passing it is not evidence that it is: if the estimator is
 systematically wrong today, these baselines are wrong by exactly the same
 amount and the test still passes. Validating accuracy needs a paired session
 against a reference instrument, which is separate outstanding work.
+
+The per-shot figures quoted below are LCMF-v1's; LCMF-v2 places each antenna
+itself, so its angles differ. The bounds test plausibility, not v1's numbers.
 """
 
 import json

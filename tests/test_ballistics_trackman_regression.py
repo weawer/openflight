@@ -25,8 +25,9 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ANALYSIS = _REPO_ROOT / "scripts" / "analysis"
-if str(_ANALYSIS) not in sys.path:
-    sys.path.insert(0, str(_ANALYSIS))
+for _path in (_ANALYSIS, _REPO_ROOT / "tests"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from validate_ballistics import (  # noqa: E402  (path set up above)
     _stats,
@@ -51,18 +52,19 @@ TRACKMAN_CSV = _REPO_ROOT / "session_logs" / "OpenFlight-Test.Normalized.csv"
 # external published fit, not tuned to this capture, and the driver ceiling
 # was left where it was rather than raised.
 #
+# flight-fit-v1 is fitted to this capture, so every ceiling here is in-sample; the
+# held-out numbers are in ballistics.FLIGHT_FIT_V1.calibration.
+#
 # Ceilings sit slightly above the measured values to absorb float/platform
 # drift. Lower them again if the model improves; never raise them.
 RMSE_BUDGET_YARDS = {
-    "driver": 3.0,
-    "7-iron": 2.0,
-    "pitching wedge": 5.5,
+    "driver": 1.25,
+    "7-iron": 0.45,
+    "pitching wedge": 1.7,
 }
-OVERALL_RMSE_BUDGET_YARDS = 3.5
+OVERALL_RMSE_BUDGET_YARDS = 1.2
 
 # Apex ceilings in FEET (TrackMan's "Max Height - Height" column is feet).
-# Apex is the strongest evidence the quadratic form is right: nothing was ever
-# fitted against it, so the improvement is out-of-sample.
 #
 #   club            Hill (#229)   quadratic
 #   7-iron            18.15         1.53
@@ -73,11 +75,27 @@ OVERALL_RMSE_BUDGET_YARDS = 3.5
 # Seeded above measured to absorb float/platform drift, matching the carry
 # budgets above. Lower them when the model improves; never raise them.
 APEX_RMSE_BUDGET_FEET = {
-    "driver": 4.0,
-    "7-iron": 2.0,
-    "pitching wedge": 3.5,
+    "driver": 0.85,
+    "7-iron": 1.1,
+    "pitching wedge": 0.85,
 }
-OVERALL_APEX_RMSE_BUDGET_FEET = 3.0
+OVERALL_APEX_RMSE_BUDGET_FEET = 0.9
+
+# Landing angle ceilings in DEGREES ("Carry Flat - Land. Angle").
+LANDING_ANGLE_RMSE_BUDGET_DEG = {
+    "driver": 0.45,
+    "7-iron": 0.8,
+    "pitching wedge": 1.3,
+}
+OVERALL_LANDING_ANGLE_RMSE_BUDGET_DEG = 0.9
+
+# Hang time ceilings in SECONDS ("Carry Flat - Time").
+HANG_TIME_RMSE_BUDGET_S = {
+    "driver": 0.09,
+    "7-iron": 0.11,
+    "pitching wedge": 0.05,
+}
+OVERALL_HANG_TIME_RMSE_BUDGET_S = 0.09
 
 # The reference capture is a fixed, committed file: if the shot count changes,
 # the fixture changed and every budget above needs re-deriving.
@@ -170,4 +188,124 @@ def test_per_club_apex_rmse_within_budget(validation_rows, club):
         f"{club}: apex RMSE {stats['rmse']:.2f} ft exceeds budget {budget} ft "
         f"(bias {stats['mean']:+.2f}, max |delta| {stats['max_abs']:.2f}, "
         f"n={stats['n']})."
+    )
+
+
+def _deltas(rows, attr, club=None):
+    """Errors for one output, skipping rows whose source did not measure it."""
+    return [
+        getattr(r, attr)
+        for r in rows
+        if getattr(r, attr) is not None and (club is None or r.club == club)
+    ]
+
+
+SHAPE_BUDGETS = {
+    # output: (row attribute, unit, per-club budgets, overall budget)
+    "landing angle": (
+        "delta_landing_angle_deg",
+        "deg",
+        LANDING_ANGLE_RMSE_BUDGET_DEG,
+        OVERALL_LANDING_ANGLE_RMSE_BUDGET_DEG,
+    ),
+    "hang time": (
+        "delta_hang_time_s",
+        "s",
+        HANG_TIME_RMSE_BUDGET_S,
+        OVERALL_HANG_TIME_RMSE_BUDGET_S,
+    ),
+}
+
+
+@pytest.mark.parametrize("output", sorted(SHAPE_BUDGETS))
+def test_reference_capture_has_every_shape_measurement(validation_rows, output):
+    attr = SHAPE_BUDGETS[output][0]
+    assert len(_deltas(validation_rows, attr)) == EXPECTED_SHOT_COUNT, (
+        f"the fixture lost its {output} column: every {output} budget would pass vacuously"
+    )
+
+
+@pytest.mark.parametrize("output", sorted(SHAPE_BUDGETS))
+def test_overall_shape_rmse_within_budget(validation_rows, output):
+    attr, unit, _, budget = SHAPE_BUDGETS[output]
+    stats = _stats(_deltas(validation_rows, attr))
+    assert stats["rmse"] <= budget, (
+        f"Overall {output} RMSE {stats['rmse']:.2f} {unit} exceeds budget {budget} {unit} "
+        f"(bias {stats['mean']:+.2f}, max |delta| {stats['max_abs']:.2f}, n={stats['n']})."
+    )
+
+
+@pytest.mark.parametrize(
+    "output, club",
+    [(o, c) for o in sorted(SHAPE_BUDGETS) for c in sorted(SHAPE_BUDGETS[o][2])],
+)
+def test_per_club_shape_rmse_within_budget(validation_rows, output, club):
+    attr, unit, budgets, _ = SHAPE_BUDGETS[output]
+    deltas = _deltas(validation_rows, attr, club)
+    assert deltas, f"No reference shots with {output} for club {club!r}"
+    stats = _stats(deltas)
+    assert stats["rmse"] <= budgets[club], (
+        f"{club}: {output} RMSE {stats['rmse']:.2f} {unit} exceeds budget {budgets[club]} "
+        f"{unit} (bias {stats['mean']:+.2f}, max |delta| {stats['max_abs']:.2f}, "
+        f"n={stats['n']})."
+    )
+
+
+# Total ("Est. Total Flat - Length", yards): normalized carry plus the active fairway
+# bounce and roll, against the export's estimated total. The roll is not fitted here.
+TOTAL_RMSE_BUDGET_YARDS = {
+    "driver": 2.15,
+    "7-iron": 0.6,
+    "pitching wedge": 1.3,
+}
+OVERALL_TOTAL_RMSE_BUDGET_YARDS = 1.45
+
+
+@pytest.fixture(scope="module")
+def total_deltas():
+    """(club, model total - export total) per shot, flown at the normalized density."""
+    import math
+
+    from tm_owner_export import number, owner_shots
+    from validate_ballistics import TM_FLAT_AIR_DENSITY, _normalize_club
+
+    from openflight.flight_sim import LaunchConditions, simulate
+
+    if not TRACKMAN_CSV.exists():
+        pytest.skip(f"TrackMan reference capture not present: {TRACKMAN_CSV}")
+    out = []
+    for shot in owner_shots():
+        launch = LaunchConditions(
+            number(shot, "Ball Speed"),
+            number(shot, "Launch Angle"),
+            number(shot, "Launch Direction") or 0.0,
+            number(shot, "Spin Rate"),
+            number(shot, "Spin Axis") or 0.0,
+            "measured",
+        )
+        rest = simulate(launch, air_density=TM_FLAT_AIR_DENSITY).rest_point()
+        total = number(shot, "Est. Total Flat - Length")
+        if rest is not None and total is not None:
+            out.append((_normalize_club(shot["Club"]), math.hypot(*rest) - total))
+    return out
+
+
+def test_every_reference_shot_has_a_total(total_deltas):
+    assert len(total_deltas) == EXPECTED_SHOT_COUNT
+
+
+def test_overall_total_rmse_within_budget(total_deltas):
+    stats = _stats([d for _, d in total_deltas])
+    assert stats["rmse"] <= OVERALL_TOTAL_RMSE_BUDGET_YARDS, (
+        f"Overall total RMSE {stats['rmse']:.2f} yd exceeds budget "
+        f"{OVERALL_TOTAL_RMSE_BUDGET_YARDS} yd (bias {stats['mean']:+.2f}, n={stats['n']})."
+    )
+
+
+@pytest.mark.parametrize("club", sorted(TOTAL_RMSE_BUDGET_YARDS))
+def test_per_club_total_rmse_within_budget(total_deltas, club):
+    stats = _stats([d for c, d in total_deltas if c == club])
+    assert stats["rmse"] <= TOTAL_RMSE_BUDGET_YARDS[club], (
+        f"{club}: total RMSE {stats['rmse']:.2f} yd exceeds budget "
+        f"{TOTAL_RMSE_BUDGET_YARDS[club]} yd (bias {stats['mean']:+.2f}, n={stats['n']})."
     )

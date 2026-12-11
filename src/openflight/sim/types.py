@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Optional, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 from openflight.clubs import ClubType
 
@@ -44,6 +44,35 @@ class ConnectionState(Enum):
 
 class IncompleteShotError(Exception):
     """Shot lacks the minimum fields required to send to a simulator (ball speed)."""
+
+
+class UnmeasuredShotError(IncompleteShotError):
+    """The shot did not measure a field the simulator protocol requires.
+
+    Nothing is filled in on any install, so the shot is not sent. ``missing`` is in
+    protocol order; ``model_geometry`` and ``estimated`` name fields the shot has only
+    in those forms, which simulators are not sent.
+    """
+
+    def __init__(
+        self,
+        missing: List[str],
+        model_geometry: Sequence[str] = (),
+        estimated: Sequence[str] = (),
+    ):
+        self.missing = list(missing)
+        self.model_geometry = list(model_geometry)
+        self.estimated = list(estimated)
+        names = missing[0] if len(missing) == 1 else f"{', '.join(missing[:-1])} and {missing[-1]}"
+        message = f"{names} not measured"
+        if self.model_geometry:
+            message += (
+                f" (model geometry only, not sent to simulators (D31): "
+                f"{', '.join(self.model_geometry)})"
+            )
+        if self.estimated:
+            message += f" (not sent to simulators (D31): {'; '.join(self.estimated)})"
+        super().__init__(message)
 
 
 @dataclass
@@ -97,8 +126,10 @@ class ResolvedShot:
     """A Shot with every simulator-relevant field filled by the resolver.
 
     Field names are *logical* (protocol-neutral); each codec maps them to its
-    own wire names. ``provenance`` tags each logical field "measured" or
-    "estimated" so the UI can render per-field badges identically for any sim.
+    own wire names. ``provenance`` tags each logical field "measured",
+    "calculated" or "estimated" so the UI can render per-field badges identically
+    for any sim. An optional field with no value is None with no provenance entry
+    and is left off the wire.
     """
 
     shot_number: int
@@ -109,15 +140,15 @@ class ResolvedShot:
     spin_axis_deg: float
     back_spin_rpm: float
     side_spin_rpm: float
-    carry_yards: float
-    club_path_deg: float
+    carry_yards: Optional[float]
+    club_path_deg: Optional[float]
     club: ClubType
     club_speed_mph: Optional[float] = None  # None => no club-speed data
     provenance: Dict[str, str] = field(default_factory=dict)
 
     def as_values(self) -> Dict[str, Optional[float]]:
-        """Logical field -> value map (keys match ``provenance``) for the UI."""
-        return {
+        """Logical field -> value map (keys match ``provenance``); unsent fields are omitted."""
+        values = {
             "ball_speed": self.ball_speed_mph,
             "vla": self.vla,
             "hla": self.hla,
@@ -128,6 +159,11 @@ class ResolvedShot:
             "carry": self.carry_yards,
             "club_speed": self.club_speed_mph,
             "club_path": self.club_path_deg,
+        }
+        return {
+            name: value
+            for name, value in values.items()
+            if value is not None or name in self.provenance
         }
 
 
@@ -148,6 +184,8 @@ class PlayerState:
     handed: str = "RH"
     club: ClubType = ClubType.DRIVER
     shot_counter: int = 0
+    # True once a simulator said which hand: until then ``handed`` is only the default
+    handed_reported: bool = False
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -162,5 +200,6 @@ class PlayerState:
         with self._lock:
             if update.handed is not None:
                 self.handed = update.handed
+                self.handed_reported = True
             if update.club is not None:
                 self.club = update.club

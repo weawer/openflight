@@ -86,7 +86,7 @@ class TestLogTriggerEvent:
             ball_speed_mph=155.3,
             club_speed_mph=103.2,
             spin_rpm=2800,
-            carry_yards=265,
+            table_carry_estimate_yards=265,
             latency_ms=12.5,
         )
 
@@ -107,7 +107,7 @@ class TestLogTriggerEvent:
         assert entry["ball_speed_mph"] == 155.3
         assert entry["club_speed_mph"] == 103.2
         assert entry["spin_rpm"] == 2800
-        assert entry["carry_yards"] == 265
+        assert entry["table_carry_estimate_yards"] == 265
         assert entry["latency_ms"] == 12.5
         assert len(entry["all_outbound_speeds"]) == 3
         assert len(entry["all_inbound_speeds"]) == 2
@@ -157,6 +157,68 @@ class TestLogTriggerEvent:
 
 class TestLogShot:
     """Tests for shot logging."""
+
+    def test_publication_evidence_is_session_pinned_without_counting_another_shot(
+        self,
+        tmp_path,
+    ):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        session_uuid = logger.active_session_uuid
+        timing = {
+            "schema": "openflight.shot_stage_timing",
+            "version": 1,
+            "server": {
+                "publication": {
+                    "status": "measured",
+                    "duration_ns": 123,
+                    "end_event": "server_websocket_emit_invoked",
+                }
+            },
+        }
+
+        def row(uuid):
+            return {
+                "session_uuid": uuid,
+                "shot_number": 7,
+                "emit_event": "shot",
+                "stage_timing": timing,
+            }
+
+        assert logger.log_shot_publication(session_uuid, row(session_uuid))
+        assert not logger.log_shot_publication("replacement-session", row("replacement-session"))
+
+        entries = [json.loads(line) for line in logger.session_path.read_text().splitlines()]
+        publication = [entry for entry in entries if entry["type"] == "shot_publication"]
+        assert len(publication) == 1
+        assert publication[0]["session_uuid"] == session_uuid
+        assert publication[0]["shot_number"] == 7
+        assert publication[0]["stage_timing"] == timing
+        assert logger.stats["shots_detected"] == 0
+
+    def test_pipeline_stages_declare_clock_domain_and_ui_boundary(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        shot = Shot(ball_speed_mph=150.0, timestamp=datetime.now(), shot_number=1)
+        pipeline_ms = {
+            "initial_ui": 120.0,
+            "iwr6843": 7550.0,
+            "camera_capture": 40.0,
+            "camera_wait": 0.2,
+            "camera_analysis": 300.0,
+            "enrichment": 7860.0,
+        }
+
+        logger.log_shot(shot, pipeline_ms=pipeline_ms)
+
+        entry = json.loads(logger.session_path.read_text().strip().split("\n")[-1])
+        assert entry["pipeline_ms"] == pipeline_ms
+        assert entry["pipeline_timing"]["clock_domains"]["initial_ui"] == ("host_epoch_difference")
+        assert entry["pipeline_timing"]["clock_domains"]["iwr6843"] == "host_monotonic"
+        assert (
+            "does not include browser rendering"
+            in entry["pipeline_timing"]["definitions"]["initial_ui"]
+        )
 
     def test_shot_uses_detection_time_shot_number(self, tmp_path):
         logger = SessionLogger(log_dir=tmp_path, enabled=True)
@@ -535,6 +597,75 @@ class TestLogIWR6843Capture:
 
         entry = json.loads(logger.session_path.read_text().strip().split("\n")[-1])
         assert entry["club_path"] is None
+        assert entry["gate_event"] is None
+
+    def test_iwr6843_capture_records_a_partial_dump_apart_from_the_capture(self, tmp_path):
+        """A transfer that ended early keeps its bytes, never as the shot's dump."""
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        partial = {
+            "path": "/data/iwr6843/iwr6843_20261024_101500_000_007.partial.l3dump",
+            "bytes": 711_201,
+            "expected_bytes": 732_812,
+            "complete": False,
+        }
+
+        logger.log_iwr6843_capture(
+            shot_number=7,
+            shot_timestamp=100.0,
+            trigger_timestamp=100.002,
+            capture_path=None,
+            capture_bytes=0,
+            dump_duration_s=11.3,
+            capture_error="IWR6843 dump ended early (711201 of 732812 bytes)",
+            ball_speed_mph=94.5,
+            partial_capture=partial,
+        )
+
+        entry = json.loads(logger.session_path.read_text().strip().split("\n")[-1])
+        assert entry["capture_path"] is None and entry["capture_bytes"] == 0
+        assert entry["capture_complete"] is False
+        assert entry["partial_capture"] == partial
+
+    def test_iwr6843_capture_marks_a_complete_dump(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        logger.log_iwr6843_capture(
+            shot_number=1,
+            shot_timestamp=100.0,
+            trigger_timestamp=100.002,
+            capture_path="/data/iwr6843/x.l3dump",
+            capture_bytes=732_812,
+            dump_duration_s=7.1,
+            capture_error=None,
+            ball_speed_mph=94.5,
+        )
+        entry = json.loads(logger.session_path.read_text().strip().split("\n")[-1])
+        assert entry["capture_complete"] is True
+        assert entry["partial_capture"] is None
+
+    def test_iwr6843_capture_keeps_shared_gate_evidence(self, tmp_path):
+        from openflight.gate_timing import GateEvent
+
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        event = GateEvent.observe(None, 100.0)
+        logger.log_iwr6843_capture(
+            shot_number=1,
+            shot_timestamp=100.0,
+            trigger_timestamp=100.0,
+            capture_path=None,
+            capture_bytes=12,
+            dump_duration_s=0.1,
+            capture_error=None,
+            ball_speed_mph=94.5,
+            gate_event=event.to_dict(),
+        )
+        entry = json.loads(logger.session_path.read_text().strip().split("\n")[-1])
+        assert entry["gate_event"] == event.to_dict()
+        assert entry["gate_event"]["kernel_mono_interval_ns"] is None
+        logger.end_session()
+
 
 
 class TestLogClockSync:
@@ -592,6 +723,7 @@ class TestSessionIdentity:
 
     def test_session_start_has_uuid_and_format_version(self, tmp_path):
         import uuid
+        from datetime import datetime, timezone
 
         import openflight
 
@@ -603,11 +735,48 @@ class TestSessionIdentity:
         assert entry["session_uuid"] != entry["session_id"]
         assert entry["format_version"] == 2
         assert entry["app_version"] == openflight.__version__
+        started = datetime.fromisoformat(entry["started_at_utc"])
+        assert started.tzinfo is not None
+        assert started.utcoffset() == timezone.utc.utcoffset(started)
 
     def test_session_uuid_is_unique_per_session(self, tmp_path):
         first = self._start_entry(tmp_path / "a")
         second = self._start_entry(tmp_path / "b")
         assert first["session_uuid"] != second["session_uuid"]
+
+    def test_session_start_records_runtime_provenance(self, tmp_path):
+        expected = {"schema_version": 1, "source_snapshot": {"status": "preserved"}}
+        captured_identifiers = []
+
+        def collect(_log_dir, session_identifier):
+            captured_identifiers.append(session_identifier)
+            return expected
+
+        logger = SessionLogger(
+            log_dir=tmp_path,
+            provenance_collector=collect,
+        )
+        logger.start_session()
+        logger.end_session()
+
+        with next(tmp_path.glob("session_*.jsonl")).open() as handle:
+            entry = json.loads(handle.readline())
+        assert entry["runtime_provenance"] == expected
+        assert captured_identifiers == [entry["session_uuid"]]
+
+    def test_provenance_failure_does_not_prevent_session_start(self, tmp_path):
+        def fail(_log_dir, _session_id):
+            raise OSError("snapshot unavailable")
+
+        logger = SessionLogger(log_dir=tmp_path, provenance_collector=fail)
+        session_id = logger.start_session()
+        logger.end_session()
+
+        assert session_id
+        with next(tmp_path.glob("session_*.jsonl")).open() as handle:
+            entry = json.loads(handle.readline())
+        assert entry["runtime_provenance"]["source_snapshot"]["status"] == "unavailable"
+        assert "snapshot unavailable" in entry["runtime_provenance"]["source_snapshot"]["reason"]
 
 
 class _ConcurrencyProbeStream:
@@ -754,3 +923,74 @@ def test_power_status_writes_structured_session_entry(tmp_path):
     assert entry["state"] == "on_battery"
     assert entry["battery_percent"] == 42.5
     assert entry["external_power"] is False
+
+
+class TestLogShotUpdate:
+    """A late update replaces a logged shot; it never counts as another shot."""
+
+    @staticmethod
+    def _logged_shot(logger):
+        shot = Shot(ball_speed_mph=150.0, timestamp=datetime.now(), shot_number=3)
+        assert logger.log_shot(shot, expected_session_uuid=logger.active_session_uuid)
+        return shot
+
+    def test_update_writes_shot_updated_entry_without_counting_a_shot(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        shot = self._logged_shot(logger)
+        shot.launch_angle_vertical = 14.0
+        shot.launch_angle_vertical_source = "radar"
+
+        assert logger.log_shot_update(
+            shot,
+            {"initial_ui": 900.0, "iwr6843": 21000.0},
+            update={"reason": "late_enrichment", "late_by_ms": 1500.0},
+            expected_session_uuid=logger.active_session_uuid,
+        )
+
+        entries = [json.loads(line) for line in logger.session_path.read_text().splitlines()]
+        assert [entry["type"] for entry in entries].count("shot_detected") == 1
+        updates = [entry for entry in entries if entry["type"] == "shot_updated"]
+        assert len(updates) == 1
+        assert updates[0]["shot_number"] == 3
+        assert updates[0]["launch_angle_vertical"] == 14.0
+        assert updates[0]["update"] == {"reason": "late_enrichment", "late_by_ms": 1500.0}
+        assert updates[0]["pipeline_ms"]["iwr6843"] == 21000.0
+        assert updates[0]["pipeline_timing"]["authoritative_contract"] == "stage_timing"
+        assert logger.stats["shots_detected"] == 1
+
+    @pytest.mark.parametrize("update", [False, True], ids=["shot", "update"])
+    def test_a_pinned_write_after_a_session_rollover_is_refused(self, tmp_path, update):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        shot = (
+            self._logged_shot(logger)
+            if update
+            else Shot(ball_speed_mph=100.0, timestamp=datetime.now(), shot_number=1)
+        )
+        pinned = logger.active_session_uuid
+        with logger._write_lock:
+            logger._session_uuid = "replacement-session"
+
+        if update:
+            written = logger.log_shot_update(
+                shot, update={"reason": "x"}, expected_session_uuid=pinned
+            )
+        else:
+            written = logger.log_shot(shot, expected_session_uuid=pinned)
+
+        assert written is False
+        assert logger.stats["shots_detected"] == int(update)
+        text = logger.session_path.read_text(encoding="utf-8")
+        assert "shot_updated" not in text and ("shot_detected" in text) is update
+
+    def test_update_requires_the_shot_number_it_replaces_and_a_logging_unit(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        shot = Shot(ball_speed_mph=150.0, timestamp=datetime.now())
+
+        assert logger.log_shot_update(shot, update={"reason": "x"}) is False
+        assert "shot_updated" not in logger.session_path.read_text(encoding="utf-8")
+        disabled = SessionLogger(log_dir=tmp_path / "off", enabled=False)
+        shot.shot_number = 1
+        assert disabled.log_shot_update(shot, update={"reason": "x"}) is False

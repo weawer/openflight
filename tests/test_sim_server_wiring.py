@@ -49,8 +49,11 @@ class _FakeConnector:
 
 
 def _shot():
+    # every field OpenConnect requires, measured: nothing is filled in (decision 1)
     return Shot(ball_speed_mph=140.0, timestamp=datetime(2026, 6, 13, 12, 0, 0),
-                club=ClubType.DRIVER, launch_angle_vertical=12.0)
+                club=ClubType.DRIVER, launch_angle_vertical=12.0,
+                launch_angle_horizontal=1.0, spin_rpm=2600.0, spin_confidence=0.9,
+                spin_axis_deg=1.0, spin_axis_source="calculated (D-plane tilt)")
 
 
 def test_forward_fans_out_to_connected_only(server):
@@ -224,3 +227,112 @@ def test_forward_swallows_send_failure(server):
     assert len(failed) == 1 and failed[0][1]["target"] == "gspro"
     # a failed connector must not block delivery to the others
     assert len(other.sent) == 1
+
+
+def _strict_json(data):
+    import json  # pylint: disable=import-outside-toplevel
+
+    def reject(token):
+        raise ValueError(f"non-finite token {token}")
+
+    if isinstance(data, (bytes, str)):
+        return json.loads(data, parse_constant=reject)
+    return json.loads(json.dumps(data, allow_nan=False), parse_constant=reject)
+
+
+def test_a_non_finite_shot_reaches_no_simulator_and_says_why(server, monkeypatch):
+    """A NaN angle is a missing one: the shot is not sent, nothing is filled in, and the
+    drop event and the sim-send log are strict JSON."""
+    import math  # pylint: disable=import-outside-toplevel
+
+    logged = []
+
+    class SessionLog:
+        @staticmethod
+        def log_sim_send(**entry):
+            logged.append(entry)
+
+        @staticmethod
+        def log_sim_not_sent(**entry):
+            logged.append(entry)
+
+    monkeypatch.setattr(server, "get_session_logger", lambda: SessionLog())
+    connector = _FakeConnector("gspro")
+    server.sim_connectors = [connector]
+    shot = Shot(
+        ball_speed_mph=140.0,
+        timestamp=datetime(2026, 6, 13, 12, 0, 0),
+        club=ClubType.DRIVER,
+        launch_angle_vertical=math.nan,
+        launch_angle_horizontal=math.nan,
+        spin_axis_deg=math.inf,
+    )
+    server._forward_shot_to_simulators(shot)
+
+    assert connector.sent == []
+    assert _strict_json(logged[0])["missing"] == [
+        "vertical launch", "horizontal launch", "spin", "spin axis"
+    ]
+    dropped = [a_[1] for a_, k in server._emitted if a_[0] == "sim_shot_dropped"][0]
+    assert _strict_json(dropped)["missing"] == logged[0]["missing"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_a_non_finite_launch_confidence_still_sends_the_measured_shot(server, bad):
+    """A NaN confidence must not make carry NaN and drop the whole send."""
+    connector = _FakeConnector("gspro")
+    server.sim_connectors = [connector]
+
+    def shot(confidence):
+        measured = _shot()
+        measured.launch_angle_confidence = confidence
+        return measured
+
+    server._forward_shot_to_simulators(shot(bad))
+    server._forward_shot_to_simulators(shot(None))
+    assert not any(a_[0] == "sim_shot_dropped" for a_, k in server._emitted)
+    with_bad, with_none = connector.sent
+    assert with_bad.carry_yards == with_none.carry_yards
+    assert with_bad.vla == 12.0 and with_bad.provenance["vla"] == "measured"
+
+
+@pytest.mark.parametrize(
+    "setup,sim,connected,expected",
+    [
+        (None, None, False, {"handed": "RH", "source": "default"}),
+        ("LH", None, False, {"handed": "LH", "source": "setup"}),
+        ("LH", None, True, {"handed": "LH", "source": "setup"}),
+        ("LH", "RH", True, {"handed": "RH", "source": "simulator"}),
+        ("RH", "LH", True, {"handed": "LH", "source": "simulator"}),
+        ("LH", "RH", False, {"handed": "LH", "source": "setup"}),
+    ],
+)
+def test_a_connected_simulators_hand_wins_else_the_setups(
+    server, monkeypatch, setup, sim, connected, expected
+):
+    monkeypatch.setattr(server, "golfer_handed", setup)
+    server.sim_connectors = [_FakeConnector("gspro", connected=connected)]
+    if sim:
+        server._sim_on_inbound("gspro", PlayerUpdate(handed=sim))
+    assert server.golfer_handedness() == expected
+
+
+def test_a_simulators_club_alone_leaves_the_setups_hand(server, monkeypatch):
+    monkeypatch.setattr(server, "golfer_handed", "LH")
+    monkeypatch.setattr(server, "monitor", None)
+    server.sim_connectors = [_FakeConnector("gspro")]
+    server._sim_on_inbound("gspro", PlayerUpdate(club=ClubType.IRON_7))
+    assert server.golfer_handedness() == {"handed": "LH", "source": "setup"}
+
+
+def test_the_scoreboard_hears_the_hand_when_a_simulator_changes_it(server, monkeypatch):
+    monkeypatch.setattr(server, "golfer_handed", None)
+    server.sim_connectors = [_FakeConnector("gspro")]
+    server._sim_on_inbound("gspro", PlayerUpdate(handed="LH"))
+    sent = [a_[1] for a_, _k in server._emitted if a_[0] == "handedness"]
+    assert sent == [{"handed": "LH", "source": "simulator"}]
+
+
+def test_the_session_log_records_the_hand(server, monkeypatch):
+    monkeypatch.setattr(server, "golfer_handed", "LH")
+    assert server._session_start_config()["golfer"] == {"handed": "LH", "source": "setup"}

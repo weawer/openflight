@@ -274,6 +274,8 @@ def test_server_publishes_high_speed_camera_status_without_blocking_ops(
             "openflight-server",
             "--no-logging",
             "--camera-capture",
+            "--rig-geometry",
+            "config/enclosure_v3_rig_geometry.json",
             "--startup-status-file",
             str(status_path),
         ],
@@ -296,11 +298,10 @@ def test_server_publishes_high_speed_camera_status_without_blocking_ops(
     assert states["ops"] == "ready"
 
 
-def test_camera_shot_analysis_enables_capture_and_replaces_legacy_analysis(tmp_path, monkeypatch):
+def test_camera_shot_analysis_is_refused_before_any_hardware_starts(tmp_path, monkeypatch):
     from openflight import server
 
     status_path = tmp_path / "status.json"
-    init_calls = []
     monkeypatch.setattr(
         sys,
         "argv",
@@ -314,21 +315,16 @@ def test_camera_shot_analysis_enables_capture_and_replaces_legacy_analysis(tmp_p
     )
     monkeypatch.setattr(server, "init_session_logger", lambda **_kwargs: None)
     monkeypatch.setattr(
-        server,
-        "init_camera_capture",
-        lambda **kwargs: init_calls.append(kwargs) or True,
+        server, "init_camera_capture", lambda **_kwargs: pytest.fail("camera must not start")
     )
-    monkeypatch.setattr(server, "start_monitor", lambda **_kwargs: None)
-    monkeypatch.setattr(server.socketio, "run", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(server, "_cleanup_hardware_for_shutdown", lambda: None)
+    monkeypatch.setattr(
+        server, "start_monitor", lambda **_kwargs: pytest.fail("monitor must not start")
+    )
 
-    server.main()
+    with pytest.raises(SystemExit) as exc_info:
+        server.main()
 
-    assert len(init_calls) == 1
-    assert init_calls[0]["shot_analysis_enabled"] is True
-    payload = json.loads(status_path.read_text(encoding="utf-8"))
-    states = {component["id"]: component["state"] for component in payload["components"]}
-    assert states["camera"] == "ready"
+    assert exc_info.value.code == 2
 
 
 def test_server_publishes_ops_failure_and_cleans_up(tmp_path, monkeypatch):
@@ -373,7 +369,8 @@ def test_server_publishes_ops_failure_and_cleans_up(tmp_path, monkeypatch):
         (
             "IWR6843 did not acknowledge 'sensorStop'; the firmware may be wedged "
             "(press RESET and retry)",
-            "Press RESET on the TI radar, then relaunch OpenFlight.",
+            "Press RESET on the TI radar; if it still fails, unplug and replug its USB "
+            "cable, then relaunch OpenFlight.",
         ),
         (
             "IWR6843 serial port is unavailable",
@@ -395,6 +392,8 @@ def test_server_publishes_specific_ti_recovery(
             "openflight-server",
             "--no-logging",
             "--iwr6843",
+            "--rig-geometry",
+            "config/enclosure_v3_rig_geometry.json",
             "--startup-status-file",
             str(status_path),
         ],

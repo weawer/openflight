@@ -82,6 +82,23 @@ def test_phone_calibration_requires_an_enabled_ti_radar(monkeypatch, tmp_path):
     assert not (tmp_path / "orientation.json").exists()
 
 
+def test_phone_calibration_cannot_change_the_tilt_of_a_rig(monkeypatch, tmp_path):
+    runtime = _runtime()
+    path = tmp_path / "orientation.json"
+    monkeypatch.setattr(server, "iwr6843_runtime", runtime)
+    monkeypatch.setattr(server, "iwr6843_runtime_config", {"tilt_source": "rig_file"})
+    monkeypatch.setattr(server, "PHONE_ORIENTATION_CALIBRATION_PATH", path)
+
+    response = server.app.test_client().post(
+        "/api/calibration/iwr6843/orientation", json=_payload(tilt_deg=12.25)
+    )
+
+    assert response.status_code == 409
+    assert "rig geometry" in response.get_json()["error"]
+    assert math.degrees(runtime.calibration.tilt_rad) == pytest.approx(10.4)
+    assert not path.exists()
+
+
 def test_phone_calibration_applies_persists_and_logs_tilt(monkeypatch, tmp_path):
     runtime = _runtime()
     original_calibration = runtime.calibration
@@ -211,10 +228,14 @@ def _restart_iwr6843(monkeypatch, tmp_path, *, tilt_deg=None):
     monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
     monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
     monkeypatch.setattr("openflight.iwr6843.monitor.tx_order_from_config", lambda _path: "normal")
+    config = tmp_path / "snapshot.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    calibration_path = tmp_path / "cal.json"
+    calibration_path.write_text("{}", encoding="utf-8")
     assert server.init_iwr6843(
         port="/dev/ttyUSB0",
-        config_path="snapshot.cfg",
-        calibration_path="cal.json",
+        config_path=str(config),
+        calibration_path=str(calibration_path),
         output_dir=tmp_path,
         trigger_pin=17,
         tee_range_m=1.575,
@@ -222,6 +243,7 @@ def _restart_iwr6843(monkeypatch, tmp_path, *, tilt_deg=None):
         tx_order="auto",
         capture_timeout_s=12.0,
         tilt_deg=tilt_deg,
+        radar_height_m=0.15,
     )
 
 

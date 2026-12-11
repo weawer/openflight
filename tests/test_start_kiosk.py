@@ -21,15 +21,24 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts/start-kiosk.sh"
 
 
-def _dry_run(*args: str) -> list[str]:
+def _dry_run(*args: str, env: dict[str, str] | None = None, stderr: bool = False):
+    """The server command (and, with ``stderr``, what the dry run said on stderr)."""
     result = subprocess.run(
         ["bash", "scripts/start-kiosk.sh", *args, "--dry-run"],
         cwd=REPO_ROOT,
+        env=_with_env(env),
         check=True,
         capture_output=True,
         text=True,
     )
-    return shlex.split(result.stdout)
+    command = shlex.split(result.stdout)
+    # PROJECT_DIR comes from `pwd`, which may spell the checkout differently
+    for flag, default, tail in zip(RIG[::2], RIG[1::2], DEFAULT_TAILS):
+        if flag in command:
+            index = command.index(flag) + 1
+            if command[index].endswith(tail):
+                command[index] = default
+    return (command, result.stderr) if stderr else command
 
 
 def _script() -> str:
@@ -37,7 +46,8 @@ def _script() -> str:
 
 
 def test_default_command_is_minimal():
-    assert _dry_run() == ["openflight-server", "--web-port", "8080"]
+    assert _dry_run() == ["openflight-server", "--web-port", "8080", *RIG]
+    assert Path(RIG[1]).is_file()
 
 
 def test_server_arguments_pass_through_unchanged():
@@ -51,31 +61,16 @@ def test_server_arguments_pass_through_unchanged():
         "--no-ballistics",
     ]
 
-    assert _dry_run(*arguments) == ["openflight-server", "--web-port", "8080", *arguments]
+    assert _dry_run(*arguments) == ["openflight-server", "--web-port", "8080", *arguments, *RIG]
 
 
 def test_hardware_trigger_speed_alias_passes_through_to_server():
     """The thin wrapper forwards the documented threshold alias unchanged."""
     arguments = ["--trigger", "hardware", "--trigger-speed", "10"]
 
-    assert _dry_run(*arguments) == ["openflight-server", "--web-port", "8080", *arguments]
+    assert _dry_run(*arguments) == ["openflight-server", "--web-port", "8080", *arguments, *RIG]
 
 
-def test_camera_shot_analysis_is_a_standalone_kiosk_camera_mode():
-    assert _dry_run("--camera-shot-analysis") == [
-        "openflight-server",
-        "--web-port",
-        "8080",
-        "--camera-shot-analysis",
-    ]
-
-    script = _script()
-    camera_helper = script[
-        script.index("has_camera_arg() {") : script.index("normalize_mock_swing_speed() {")
-    ]
-    assert "--camera-capture" in camera_helper
-    assert "--camera-shot-analysis" in camera_helper
-    assert "if has_camera_arg; then" in script
 
 
 @pytest.mark.parametrize("alias", ["--radar-port", "--ops-port"])
@@ -86,6 +81,7 @@ def test_radar_alias_is_distinct_from_web_port(alias):
         "9090",
         "--port",
         "/dev/serial0",
+        *RIG,
     ]
 
 
@@ -100,6 +96,7 @@ def test_buffer_split_alias(preset, segments):
         "8080",
         "--sound-pre-trigger",
         segments,
+        *RIG,
     ]
 
 
@@ -112,6 +109,7 @@ def test_short_kiosk_aliases_are_translated():
         "--debug",
         "--session-location",
         "garage",
+        *RIG,
     ]
 
 
@@ -122,6 +120,7 @@ def test_mock_swing_speed_alias_is_preserved(arguments):
         "--web-port",
         "8080",
         "--mock-swing-speed",
+        *RIG,
     ]
 
 
@@ -199,8 +198,12 @@ def test_camera_capture_uses_system_python_for_sync_and_server_start():
         script.index("UV_SYNC_ARGS=(--quiet)") : script.index("\nconfigure_kld7_latency\n")
     ]
 
-    assert "export UV_PYTHON=/usr/bin/python3" in camera_branch
-    assert "uv venv --clear --system-site-packages --python /usr/bin/python3" in camera_branch
+    # the system-Python venv rule is shared with start-tester.sh
+    helper = (REPO_ROOT / "scripts/pi-python-env.sh").read_text(encoding="utf-8")
+    assert 'OPENFLIGHT_SYSTEM_PYTHON="${OPENFLIGHT_SYSTEM_PYTHON:-/usr/bin/python3}"' in helper
+    assert 'export UV_PYTHON="$OPENFLIGHT_SYSTEM_PYTHON"' in helper
+    assert 'uv venv --clear --system-site-packages --python "$OPENFLIGHT_SYSTEM_PYTHON"' in helper
+    assert "ensure_system_python_venv" in camera_branch
     assert "UV_SYNC_ARGS+=(--extra camera)" in camera_branch
     assert 'uv sync "${UV_SYNC_ARGS[@]}"' in camera_branch
     assert 'uv run "${UV_RUN_ARGS[@]}" "${SERVER_CMD[@]}" &' in script
@@ -951,3 +954,218 @@ def test_second_ctrl_c_stops_waiting_for_a_slow_server(running_kiosk):
     assert not _is_alive(running_kiosk.server_pid), log
     assert _wait_until_dead(running_kiosk.browser_pids) == [], log
     assert "Forcing" in log
+
+
+RIG = [
+    "--rig-geometry",
+    str(REPO_ROOT / "config/enclosure_v3_rig_geometry.json"),
+    "--camera-calibration-dir",
+    str(REPO_ROOT / "config/camera-calibration/6mm"),
+]
+
+
+DEFAULT_TAILS = ("/config/enclosure_v3_rig_geometry.json", "/config/camera-calibration/6mm")
+
+
+def _with_env(env: dict[str, str] | None) -> dict[str, str] | None:
+    """The process env plus ``env``, also forwarded when `bash` is WSL's (System32 wins)."""
+    if env is None:
+        return None
+    forwarded = ":".join(part for part in (os.environ.get("WSLENV"), *env) if part)
+    return {**os.environ, **env, "WSLENV": forwarded}
+
+
+def test_normal_native_alias_uses_one_owner_and_explicit_unit_uart():
+    package = "/reviewed/native-package"
+    uart = "/dev/serial/by-id/actual-unit-ops"
+    command = _dry_run(
+        "--normal-native",
+        package,
+        "--radar-port",
+        uart,
+        "--camera-capture-width",
+        "640",
+        "--camera-capture-height",
+        "400",
+        env={"OPENFLIGHT_STARTUP_LOG": "/tmp/normal-kiosk-test"},
+    )
+    assert command[:3] == ["openflight-server", "--web-port", "8080"]
+    assert command.count("--normal-native-package") == 1
+    assert command[command.index("--normal-native-package") + 1] == package
+    assert command.count("--normal-native-control") == 1
+    control = command[command.index("--normal-native-control") + 1]
+    assert re.fullmatch(r"/tmp/normal-kiosk-test/normal-native-\d{8}T\d{6}-\d+", control)
+    for flag, value in (
+        ("--trigger", "hardware"),
+        ("--port", uart),
+        ("--camera-capture-width", "640"),
+        ("--camera-capture-height", "400"),
+    ):
+        assert command.count(flag) == 1
+        assert command[command.index(flag) + 1] == value
+    assert command.count("--iwr6843") == command.count("--camera-capture") == 1
+    assert "--normal-native" not in command and "--radar-port" not in command
+    assert not any(argument.startswith("--tester-") for argument in command)
+    assert command[-len(RIG) :] == RIG
+
+
+def test_kiosk_wrapper_bash_syntax_is_valid():
+    subprocess.run(["bash", "-n", "scripts/start-kiosk.sh"], cwd=REPO_ROOT, check=True)
+
+
+@pytest.mark.parametrize("form", ["separate", "joined"])
+def test_a_named_rig_file_is_kept_and_not_doubled(form):
+    arguments = (
+        ["--rig-geometry", "/tmp/other_rig.json"]
+        if form == "separate"
+        else ["--rig-geometry=/tmp/other_rig.json"]
+    )
+    command = _dry_run("--iwr6843", *arguments)
+    assert command == ["openflight-server", "--web-port", "8080", "--iwr6843", *arguments, *RIG[2:]]
+
+
+@pytest.mark.parametrize("form", ["separate", "joined"])
+def test_a_named_calibration_directory_is_kept_and_not_doubled(form):
+    arguments = (
+        ["--camera-calibration-dir", "/tmp/other-lens"]
+        if form == "separate"
+        else ["--camera-calibration-dir=/tmp/other-lens"]
+    )
+    command = _dry_run(*arguments)
+    assert command == ["openflight-server", "--web-port", "8080", *arguments, *RIG[:2]]
+
+
+def test_the_default_calibration_directory_is_the_6mm_set():
+    assert RIG[2:] == ["--camera-calibration-dir", RIG[3]]
+    assert Path(RIG[3], "640x400.optical.json").is_file()
+    assert Path(RIG[3], "1280x800.placement.json").is_file()
+
+
+def test_camera_shot_analysis_is_forwarded_for_the_server_to_refuse():
+    """The wrapper passes the flag through; the server refuses it."""
+    assert _dry_run("--camera-shot-analysis") == [
+        "openflight-server",
+        "--web-port",
+        "8080",
+        "--camera-shot-analysis",
+        *RIG,
+    ]
+
+    script = _script()
+    camera_helper = script[
+        script.index("has_camera_arg() {") : script.index("normalize_mock_swing_speed() {")
+    ]
+    assert "--camera-capture" in camera_helper
+    assert "--camera-shot-analysis" in camera_helper
+    assert "if has_camera_arg; then" in script
+
+
+def test_the_ops_port_setting_reaches_the_server():
+    """openflight.service passes no arguments; a drop-in Environment= line can name the port."""
+    assert _dry_run(env={"OPENFLIGHT_OPS_PORT": "/dev/ttyAMA0"}) == [
+        "openflight-server",
+        "--web-port",
+        "8080",
+        "--port",
+        "/dev/ttyAMA0",
+        *RIG,
+    ]
+
+
+@pytest.mark.parametrize("alias", ["--radar-port", "--ops-port"])
+def test_an_explicit_radar_port_flag_wins_over_the_setting(alias):
+    command = _dry_run(alias, "/dev/ttyACM0", env={"OPENFLIGHT_OPS_PORT": "/dev/ttyAMA0"})
+
+    assert command.count("--port") == 1
+    assert command[command.index("--port") + 1] == "/dev/ttyACM0"
+    assert "/dev/ttyAMA0" not in command
+
+
+def test_an_empty_ops_port_setting_leaves_detection_to_the_driver():
+    assert "--port" not in _dry_run(env={"OPENFLIGHT_OPS_PORT": ""})
+
+
+def test_no_browser_is_a_kiosk_flag_and_never_reaches_the_server():
+    command, stderr = _dry_run("--no-browser", "--iwr6843", stderr=True)
+
+    assert "--no-browser" not in command
+    assert command[:4] == ["openflight-server", "--web-port", "8080", "--iwr6843"]
+    assert "kiosk browser: off" in stderr
+
+
+@pytest.mark.parametrize(
+    ("value", "state"), [("1", "off"), ("true", "off"), ("yes", "off"), ("", "on")]
+)
+def test_the_environment_can_turn_the_browser_off(value, state):
+    _command, stderr = _dry_run(env={"OPENFLIGHT_NO_BROWSER": value}, stderr=True)
+
+    assert f"kiosk browser: {state}" in stderr
+
+
+def test_by_default_the_kiosk_browser_still_opens():
+    _command, stderr = _dry_run(env={"OPENFLIGHT_NO_BROWSER": ""}, stderr=True)
+
+    assert "kiosk browser: on" in stderr
+
+
+def test_every_browser_launch_goes_through_the_no_browser_guard():
+    """A fullscreen kiosk window would cover the tester page."""
+    script = _script()
+    body = script[script.index("maybe_launch_kiosk_browser() {") :]
+
+    assert script.count("launch_kiosk_browser ") == script.count("maybe_launch_kiosk_browser ") + 1
+    assert 'if [ "$NO_BROWSER" = true ]; then' in body
+
+
+def _browser_origins(stderr: str) -> list[str]:
+    line = next(line for line in stderr.splitlines() if line.startswith("kiosk browser origins:"))
+    return line.split(":", 1)[1].split()
+
+
+def test_a_plain_kiosk_window_may_show_only_the_kiosk():
+    _command, stderr = _dry_run(stderr=True)
+
+    assert _browser_origins(stderr) == ["http://localhost:8080"]
+
+
+def test_a_kiosk_the_tester_started_may_also_show_the_tester_page():
+    """Its Tester button navigates the same window back to the tester page."""
+    _command, stderr = _dry_run(
+        "--tester-setup-required",
+        "--tester-config-hash",
+        "h",
+        "--tester-control-port",
+        "9000",
+        stderr=True,
+    )
+
+    assert _browser_origins(stderr) == ["http://localhost:8080", "http://localhost:9000"]
+
+
+def test_the_tester_page_origin_defaults_to_the_tester_port():
+    _command, stderr = _dry_run(
+        "--port",
+        "8090",
+        "--tester-setup-required",
+        "--tester-config-hash",
+        "h",
+        stderr=True,
+    )
+
+    assert _browser_origins(stderr) == ["http://localhost:8090", "http://localhost:8765"]
+
+
+def test_the_shell_is_handed_its_allowed_origins():
+    launcher = _launcher_function()
+    script = _script()
+
+    assert 'OPENFLIGHT_ALLOWED_ORIGINS="$origins"' in launcher
+    assert 'launch_kiosk_browser "$1" "$KIOSK_BROWSER_ORIGINS"' in script
+
+
+def test_the_shell_never_runs_as_plain_node():
+    """An editor's or agent's terminal exports ELECTRON_RUN_AS_NODE=1; Electron then runs
+    main.js as Node, where `import { BrowserWindow } from 'electron'` fails."""
+    launcher = _launcher_function()
+
+    assert "env -u ELECTRON_RUN_AS_NODE DISPLAY=:0 OPENFLIGHT_URL=" in launcher

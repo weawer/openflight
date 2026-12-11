@@ -31,25 +31,55 @@ export interface CameraCaptureSettings {
   auto_exposure?: CameraAutoExposureStatus;
 }
 
+/** Why the swing exposure controls are what they are (the resting ball is the light meter). */
+export type SwingExposureStatus =
+  | 'seeded'
+  | 'ball_driven'
+  | 'too_bright'
+  | 'too_dark'
+  | 'holding_no_ball'
+  | 'searching_for_ball'
+  | 'unavailable'
+  | 'manual';
+
 export interface CameraAutoExposureStatus {
   enabled: boolean;
-  status: 'ready' | 'adjusting' | 'lighting_required' | 'unavailable';
+  status: SwingExposureStatus;
   analysis_eligible: boolean;
   message: string;
-  motion_blur_risk: 'low' | 'elevated' | 'high';
+  frame_label?: string | null;
   capture_deferred?: boolean;
   exposure_us?: number;
   gain?: number;
+  blur_ceiling_us?: number | null;
+  sensor_limits?: {
+    exposure_min_us: number;
+    exposure_max_us: number | null;
+    gain_min: number;
+    gain_max: number;
+    gain_source?: string;
+  } | null;
+  reading?: {
+    signal_dn: number;
+    peak_fraction: number;
+    clipped_pct: number;
+    exposure_us: number;
+    gain: number;
+    source?: string;
+  } | null;
+  envelope?: {
+    sensor_min_us: number;
+    gain_cap: number;
+    blur_ceiling_us: number;
+    exposure_ceiling_us: number;
+    target_peak_fraction: number;
+  } | null;
   observation?: {
     sample_available: boolean;
     status: 'good' | 'too_dark' | 'too_bright' | 'marginal' | 'unavailable';
-    recommendation?: 'brighter' | 'darker' | 'hold';
-    message?: string;
     median?: number | null;
-    p90?: number | null;
     contrast?: number | null;
     clipped_pct?: number | null;
-    dark_pct?: number | null;
   };
 }
 

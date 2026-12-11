@@ -14,7 +14,7 @@ icon: lucide/angle
     [IWR6843 operator guide](../iwr6843/index.md#choose-a-profile).
 
 **How we measure launch angle with a 60 GHz radar.** A plain-language guide to
-the OPS243 + TI IWR6843 pipeline, the late-flight algorithm we call LCMF-v1,
+the OPS243 + TI IWR6843 pipeline, the late-flight algorithm we call LCMF,
 what three TrackMan sessions taught us, and how we plan to improve coverage
 without hiding quality.
 
@@ -22,8 +22,16 @@ without hiding quality.
 | --- | --- |
 | Angle sensor | **TI IWR6843** |
 | Speed sensor | **OPS243** |
-| Estimator | **LCMF-v1** |
-| Validation | **Three indoor TrackMan sessions** |
+| Estimator | **LCMF-v2** (per-antenna paths) |
+| Validation | **Three indoor TrackMan sessions** (LCMF-v1) |
+
+!!! warning "The running estimator is LCMF-v2"
+
+    LCMF-v2 places each IWR6843 antenna from the enclosure's rig file
+    (`--rig-geometry`) and fits the direct and floor-bounced paths for every
+    TX/RX pair. Horizontal launch is the ball's direction of motion from the TX2
+    phase. The TrackMan results below were measured with LCMF-v1, which used the
+    same gates and five models; LCMF-v2 has not been graded against TrackMan yet.
 
 **Explain it like I’m five**
 
@@ -109,7 +117,7 @@ The custom firmware saves a compact, high-detail radar movie: 12 snapshots of th
 
 *Rolling buffer mental model.* The radar is not trying to decide launch angle from one echo. It stores a short radio movie, then LCMF looks for the portion where the ball has separated from the impact mess but has not yet reached the net or screen.
 
-**LCMF-v1**
+**LCMF**
 
 ## What the algorithm actually does
 
@@ -169,7 +177,7 @@ When those inputs are right, the same LCMF-v1 estimator produces a centered resu
 | --- | --- | --- |
 | Mount tilt | Defines how the antenna frame maps into the golfer's launch frame. | Measured setting first; later add an on-rig level sensor. |
 | Tee distance | Changes the expected direct/reflected path geometry during the first few feet of flight. | Support measured distance and radar-assisted setup warnings. |
-| Mat and ball height | An elevated mat changes the ball height relative to the radar and the floor reflection. | Store ball height and mat/surface height separately. |
+| Mat and ball height | An elevated mat changes the ball height relative to the radar and the floor reflection. | Solved for each shot from that shot's own resting ball (calibrated camera + level sensor), before its radar fit. A shot never takes another shot's height: the next ball may be on a tee or other ground. A shot that cannot locate its ball assumes the unit's own ground and labels the result "ball height assumed". |
 | Net or screen distance | Defines how much clean late flight exists before impact with the screen or net. | Log it per session and use it when selecting late frames. |
 
 ### What remains true
@@ -253,7 +261,7 @@ The product answer should not be “lower the bar and call everything high confi
 
 ### Recommended confidence contract
 
-1. **Strict pass:** if normal LCMF-v1 accepts, show the radar launch angle as the primary measured value with full confidence.
+1. **Strict pass:** if normal LCMF accepts, show the radar launch angle as the primary measured value with full confidence.
 2. **Relaxed pass:** if strict LCMF no-reads but a relaxed replay passes RMS, snapshot, frame, component-spread, and OPS-speed checks, show the radar angle with a two-dot confidence marker.
 3. **Estimate:** if both radar passes fail, show the club/speed estimate exactly as we do today.
 
@@ -273,8 +281,8 @@ Driver needs an additional speed sanity check before any confidence badge. The w
 ### Club data and setup hardening
 
 - club**Keep club speed with OPS, but start collecting club-delivery evidence.** A split pre-impact/post-impact firmware mode may expose attack angle and club path research signals without pretending the TI board is the club-speed authority.
-- aim**Add TX2 for horizontal launch and shank classification.** Far-right shots should eventually be recognized as far-right shots, not forced through a purely vertical interpretation.
-- inputs**Harden tee distance, mount tilt, radar height, ball height, mat height, and net distance.** The app should support measured settings, defaults, and radar sanity checks that warn when the actual session appears to drift.
+- aim**Use TX2 horizontal launch for shank classification.** Far-right shots should eventually be recognized as far-right shots, not forced through a purely vertical interpretation.
+- inputs**Harden tee distance, mount tilt, radar height, ball height, mat height, and net distance.** The app should support measured settings, an explicit unresolved state, and radar sanity checks that warn when the actual session appears to drift.
 
 **DIY setup variables**
 
@@ -408,7 +416,7 @@ LCMF does not trust a single angle estimate. It asks five models with different 
 
 ### Deeper model notes
 
-All five models sweep candidate launch angles through the same geometry: measured tee range, radar height, ball height, mount tilt, OPS ball speed, and the tracked TI range samples. For each candidate angle, the software predicts where the direct ball echo and the floor-reflected “image ball” echo should appear. The models differ in which part of the raw radar evidence they trust most.
+All five models sweep candidate launch angles through the same geometry: each antenna's position from the rig file, measured tee range, ball height, mount tilt, OPS ball speed, and the tracked TI range samples. For each candidate angle, the software predicts, for every TX/RX pair, where the direct ball echo and the floor-reflected “image ball” echo should appear. The models differ in which part of the raw radar evidence they trust most.
 
 - channel_two8**Two-source vertical-array model.** This is the simplest complex antenna model. It treats each selected snapshot as a mixture of two steering vectors across the eight virtual vertical channels: the direct path from the real ball and the image path from the floor reflection. The nuisance coefficients are complex, so amplitude and phase of each path are allowed to float. The candidate angle wins when those two columns predict the observed eight-channel vector with low leave-one-channel-out error. This is useful because it asks, “does the array phase look like this launch angle?” without needing the range-bin shape to be perfect.
 - channel_four4_path_tdm**Four-path transmit/receive manifold model.** The floor reflection can happen on transmit, receive, or both, so the full dictionary has four path products: direct-direct, direct-ground, ground-direct, and ground-ground. Because the IWR6843 is time-division multiplexed, the later TX block sees a slightly different path phase when direct and reflected components have different radial velocities. This model includes that TDM residual phase. It is more physically complete than the two-source model, but also has more nuisance freedom, so it is paired with leave-one-channel-out scoring to avoid simply overfitting noise.
@@ -429,7 +437,7 @@ The fusion step is deliberately boring: take the five component launch angles an
 
 ### How it connects to OpenFlight
 
-The server flag --iwr6843 enables the TI capture monitor alongside the existing OPS rolling-buffer monitor. OPS still creates the shot and owns speed/carry inputs. The TI monitor captures and processes the raw IWR6843 dump, then the server merges a measured launch angle into the shot when LCMF passes quality gates. When TI does not pass, the shot still appears using the existing estimated launch angle path.
+The server flag --iwr6843 (with --rig-geometry) enables the TI capture monitor alongside the existing OPS rolling-buffer monitor. OPS still creates the shot and owns speed/carry inputs. The TI monitor captures and processes the raw IWR6843 dump, then the server merges a measured launch angle into the shot when LCMF passes quality gates. When TI does not pass, the shot still appears using the existing estimated launch angle path.
 
 This split is intentional: OPS provides the stable product backbone, while TI adds measured ball-angle evidence without forcing the whole launch monitor to depend on one chip.
 

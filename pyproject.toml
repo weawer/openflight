@@ -26,7 +26,8 @@ classifiers = [
 dependencies = [
     "pyserial>=3.5",
     "numpy>=1.20.0",
-    "scipy>=1.10.0",
+    # SciPy 1.18 changes the resting-ball fit; retain the regression-tested range.
+    "scipy>=1.10.0,<1.18",
     "tomli>=2.0.1; python_version < '3.11'",
     # Camera tracking is currently disabled; keep these out of the base install.
     # "trackers @ git+https://github.com/roboflow/trackers.git",
@@ -58,7 +59,7 @@ camera = [
 analysis = [
     "numpy>=1.20.0",
     "matplotlib>=3.5.0",
-    "scipy>=1.7.0",
+    "scipy>=1.7.0,<1.18",
 ]
 # Bluetooth Low Energy GATT server for the optional iOS connection.
 ble = [
@@ -72,6 +73,19 @@ ble = [
 openflight-server = "openflight.server:main"
 openflight-cloud = "openflight.cloud.cli:main"
 openflight-firmware = "openflight.iwr6843.firmware_cli:main"
+
+# Kiosk extensions, loaded by openflight-server at start-up: the shot models (club
+# arc, collision model, full speeds, flight: E1-E4) and, fork-only, the tester's
+# hooks, the research hooks (Pi trace, fusion snapshots) and the live impact reading.
+[project.entry-points."openflight.kiosk_extensions"]
+shot_models = "openflight.shot_models:extension"
+tester = "openflight.tester_hooks:extension"
+research = "openflight.research_hooks:extension"
+impact_live = "openflight.camera.impact_live:extension"
+
+# The shot models' metrics in the shot-metric catalogue (E1-E6), loaded on first use.
+[project.entry-points."openflight.shot_metrics"]
+shot_models = "openflight.model_metrics"
 
 [project.urls]
 Homepage = "https://github.com/open-flight/openflight"
@@ -95,7 +109,7 @@ dev = [
     "pre-commit>=4.0.0",
     "pytest>=9.0.3",
     "pytest-xdist>=3.8.0",
-    "ruff>=0.1.0",
+    "ruff==0.9.10",  # the pre-commit hook's version (.pre-commit-config.yaml)
     # zig cc builds the firmware host modules on Windows, which ships no C compiler.
     "ziglang>=0.13.0; sys_platform == 'win32'",
 ]
@@ -108,6 +122,27 @@ docs = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.format]
+# Upstream files upstream has not run ruff format on: kept in upstream's layout so
+# the fork's diff of them is its code changes only. (format.exclude adds to exclude.)
+exclude = [
+    "scripts/analysis/compare_trackman.py",
+    "scripts/analysis/experiment_spin_windows.py",
+    "scripts/analysis/sweep_ballistic_coeffs.py",
+    "scripts/analysis/validate_ballistics.py",
+    "src/openflight/ballistics.py",
+    "src/openflight/iwr6843/trajectory.py",
+    "src/openflight/ops243.py",
+    "tests/conftest.py",
+    "tests/test_compare_trackman.py",
+    "tests/test_gspro_messages.py",
+    "tests/test_launch_monitor.py",
+    "tests/test_ops243.py",
+    "tests/test_sim_resolver.py",
+    "tests/test_sim_server_wiring.py",
+    "tests/test_sim_transport.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
@@ -125,6 +160,8 @@ combine-as-imports = true
 environments = [
     "sys_platform == 'linux'",
     "sys_platform == 'darwin'",
+    # Development and the bench run on Windows too. Bless stays
+    # Linux-only by its own marker, so Windows never resolves it.
     "sys_platform == 'win32'",
 ]
 # Prefer the distro interpreter over uv-managed ones. On the Pi the venv must

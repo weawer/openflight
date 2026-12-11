@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import re
 import statistics
 import sys
@@ -44,6 +43,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from openflight.shot_updates import read_session_jsonl
 
 # ---------------------------------------------------------------------------
 # Trackman CSV column aliases
@@ -68,11 +69,16 @@ _TM_ALIAS_CONFIG: Dict[str, List[str | HeaderAlias]] = {
     "smash_factor":            ["smash factor", "smashfactor"],
     "launch_angle_vertical":   ["launch angle v", "launch angle (v)", "vertical launch", "launch angle"],
     "launch_angle_horizontal": ["launch direction", "launch angle h", "side angle", "azimuth"],
-    "spin_rpm":                ["spin rate", "total spin", "spinrate"],
-    "carry_yards":             ["carry distance", "carry"],
-    "club":                    ["club type", "club name", "club"],
-    "shot_number":             ["shot number", "shotnumber", "shot"],
-    "timestamp":               [
+    "spin_rpm": ["spin rate", "total spin", "spinrate"],
+    "club_path_deg": ["club path"],
+    "attack_angle_deg": ["attack angle", "angle of attack"],
+    "face_angle_deg": ["face angle"],
+    "face_to_path_deg": ["face to path", "face-to-path"],
+    "spin_axis_deg": ["spin axis"],
+    "carry_yards": ["carry distance", "carry"],
+    "club": ["club type", "club name", HeaderAlias("club", exact=True)],
+    "shot_number": ["shot number", "shotnumber", "shot"],
+    "timestamp": [
         "date/time",
         "datetime",
         "timestamp",
@@ -185,6 +191,11 @@ class Shot:
     launch_angle_vertical: Optional[float] = None
     launch_angle_horizontal: Optional[float] = None
     spin_rpm: Optional[float] = None
+    club_path_deg: Optional[float] = None
+    attack_angle_deg: Optional[float] = None
+    face_angle_deg: Optional[float] = None
+    face_to_path_deg: Optional[float] = None
+    spin_axis_deg: Optional[float] = None
     spin_confidence: Optional[float] = None
     spin_quality: Optional[str] = None
     spin_snr: Optional[float] = None
@@ -192,6 +203,11 @@ class Shot:
     spin_rejection_reason: Optional[str] = None
     carry_yards: Optional[float] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+
+
+def _face_to_path(face: Optional[float], path: Optional[float]) -> Optional[float]:
+    """Face to path as Trackman reports it: face angle minus club path."""
+    return face - path if face is not None and path is not None else None
 
 
 def _to_float(v: Any) -> Optional[float]:
@@ -233,49 +249,49 @@ def _parse_timestamp(v: Any) -> Optional[datetime]:
 
 
 def load_openflight(path: Path) -> List[Shot]:
-    """Load `shot_detected` entries from an OpenFlight JSONL session log."""
+    """Load `shot_detected` entries, with late updates applied, from a session log."""
     shots: List[Shot] = []
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("type") != "shot_detected":
-                continue
-            data = entry.get("data", entry)  # tolerate flat or nested
-            shots.append(Shot(
-                source="of",
-                shot_number=_to_int(data.get("shot_number")),
-                # OpenFlight uses ``ts`` at the entry level. Older logs
-                # may use ``timestamp`` instead. Try both.
-                timestamp=_parse_timestamp(
-                    entry.get("ts")
-                    or entry.get("timestamp")
-                    or data.get("timestamp")),
-                club=normalize_club(data.get("club")),
-                ball_speed_mph=_to_float(data.get("ball_speed_mph")),
-                club_speed_mph=_to_float(data.get("club_speed_mph")),
-                smash_factor=_to_float(data.get("smash_factor")),
-                launch_angle_vertical=_to_float(
-                    data.get("launch_angle_vertical")),
-                launch_angle_horizontal=_to_float(
-                    data.get("launch_angle_horizontal")),
-                spin_rpm=_to_float(data.get("spin_rpm")),
-                spin_confidence=_to_float(data.get("spin_confidence")),
-                spin_quality=data.get("spin_quality"),
-                spin_snr=_to_float(data.get("spin_snr")),
-                spin_candidate_rpm=_to_float(
-                    data.get("spin_candidate_rpm")),
-                spin_rejection_reason=data.get("spin_rejection_reason"),
-                carry_yards=_to_float(
-                    data.get("carry_spin_adjusted")
-                    or data.get("estimated_carry_yards")),
-                raw=data,
-            ))
+    for entry in read_session_jsonl(path):
+        if entry.get("type") != "shot_detected":
+            continue
+        data = entry.get("data", entry)  # tolerate flat or nested
+        shots.append(Shot(
+            source="of",
+            shot_number=_to_int(data.get("shot_number")),
+            # OpenFlight uses ``ts`` at the entry level. Older logs
+            # may use ``timestamp`` instead. Try both.
+            timestamp=_parse_timestamp(
+                entry.get("ts")
+                or entry.get("timestamp")
+                or data.get("timestamp")),
+            club=normalize_club(data.get("club")),
+            ball_speed_mph=_to_float(data.get("ball_speed_mph")),
+            club_speed_mph=_to_float(data.get("club_speed_mph")),
+            smash_factor=_to_float(data.get("smash_factor")),
+            launch_angle_vertical=_to_float(
+                data.get("launch_angle_vertical")),
+            launch_angle_horizontal=_to_float(
+                data.get("launch_angle_horizontal")),
+            spin_rpm=_to_float(data.get("spin_rpm")),
+            club_path_deg=_to_float(data.get("experimental_fused_club_path_deg")),
+            attack_angle_deg=_to_float(data.get("experimental_fused_attack_angle_deg")),
+            face_angle_deg=_to_float(data.get("experimental_face_angle_deg")),
+            face_to_path_deg=_face_to_path(
+                _to_float(data.get("experimental_face_angle_deg")),
+                _to_float(data.get("experimental_fused_club_path_deg")),
+            ),
+            spin_axis_deg=_to_float(data.get("spin_axis_deg")),
+            spin_confidence=_to_float(data.get("spin_confidence")),
+            spin_quality=data.get("spin_quality"),
+            spin_snr=_to_float(data.get("spin_snr")),
+            spin_candidate_rpm=_to_float(
+                data.get("spin_candidate_rpm")),
+            spin_rejection_reason=data.get("spin_rejection_reason"),
+            carry_yards=_to_float(
+                data.get("carry_spin_adjusted")
+                or data.get("estimated_carry_yards")),
+            raw=data,
+        ))
     return shots
 
 
@@ -352,22 +368,27 @@ def load_trackman(path: Path) -> List[Shot]:
             if carry_unit == "m" and carry is not None:
                 carry *= 1.093613
 
-            shots.append(Shot(
-                source="tm",
-                shot_number=_to_int(_get(row, "shot_number")),
-                timestamp=_parse_timestamp(_get(row, "timestamp")),
-                club=normalize_club(_get(row, "club")),
-                ball_speed_mph=ball,
-                club_speed_mph=club_sp,
-                smash_factor=_to_float(_get(row, "smash_factor")),
-                launch_angle_vertical=_to_float(
-                    _get(row, "launch_angle_vertical")),
-                launch_angle_horizontal=_to_float(
-                    _get(row, "launch_angle_horizontal")),
-                spin_rpm=_to_float(_get(row, "spin_rpm")),
-                carry_yards=carry,
-                raw=dict(row),
-            ))
+            shots.append(
+                Shot(
+                    source="tm",
+                    shot_number=_to_int(_get(row, "shot_number")),
+                    timestamp=_parse_timestamp(_get(row, "timestamp")),
+                    club=normalize_club(_get(row, "club")),
+                    ball_speed_mph=ball,
+                    club_speed_mph=club_sp,
+                    smash_factor=_to_float(_get(row, "smash_factor")),
+                    launch_angle_vertical=_to_float(_get(row, "launch_angle_vertical")),
+                    launch_angle_horizontal=_to_float(_get(row, "launch_angle_horizontal")),
+                    spin_rpm=_to_float(_get(row, "spin_rpm")),
+                    club_path_deg=_to_float(_get(row, "club_path_deg")),
+                    attack_angle_deg=_to_float(_get(row, "attack_angle_deg")),
+                    face_angle_deg=_to_float(_get(row, "face_angle_deg")),
+                    face_to_path_deg=_to_float(_get(row, "face_to_path_deg")),
+                    spin_axis_deg=_to_float(_get(row, "spin_axis_deg")),
+                    carry_yards=carry,
+                    raw=dict(row),
+                )
+            )
     return shots
 
 
@@ -475,16 +496,49 @@ _OUTPUT_FIELDS = [
     "shot_number_of", "shot_number_tm",
     "timestamp_of", "timestamp_tm",
     "club",
-    "ball_speed_of", "ball_speed_tm", "ball_speed_delta",
-    "club_speed_of", "club_speed_tm", "club_speed_delta",
-    "smash_of", "smash_tm", "smash_delta",
-    "launch_v_of", "launch_v_tm", "launch_v_delta",
-    "launch_h_of", "launch_h_tm", "launch_h_delta",
-    "spin_of", "spin_tm", "spin_delta",
-    "spin_candidate_of", "spin_confidence_of", "spin_quality_of",
-    "spin_snr_of", "spin_rejection_of",
-    "carry_of", "carry_tm", "carry_delta",
-    "match_quality", "notes",
+    "ball_speed_of",
+    "ball_speed_tm",
+    "ball_speed_delta",
+    "club_speed_of",
+    "club_speed_tm",
+    "club_speed_delta",
+    "smash_of",
+    "smash_tm",
+    "smash_delta",
+    "launch_v_of",
+    "launch_v_tm",
+    "launch_v_delta",
+    "launch_h_of",
+    "launch_h_tm",
+    "launch_h_delta",
+    "spin_of",
+    "spin_tm",
+    "spin_delta",
+    "spin_candidate_of",
+    "spin_confidence_of",
+    "spin_quality_of",
+    "spin_snr_of",
+    "spin_rejection_of",
+    "club_path_of",
+    "club_path_tm",
+    "club_path_delta",
+    "attack_of",
+    "attack_tm",
+    "attack_delta",
+    "face_angle_of",
+    "face_angle_tm",
+    "face_angle_delta",
+    "face_to_path_of",
+    "face_to_path_tm",
+    "face_to_path_delta",
+    "spin_axis_of",
+    "spin_axis_tm",
+    "spin_axis_delta",
+    "carry_of",
+    "carry_tm",
+    "carry_delta",
+    "match_quality",
+    "notes",
 ]
 
 
@@ -500,6 +554,16 @@ def _row(pair: Pair) -> Dict[str, Any]:
         if isinstance(val, float):
             return round(val, 3)
         return val
+
+    def _paired(prefix: str, attribute: str) -> Dict[str, Any]:
+        mine = getattr(of, attribute) if of else None
+        theirs = getattr(tm, attribute) if tm else None
+        return {
+            f"{prefix}_of": f(mine),
+            f"{prefix}_tm": f(theirs),
+            f"{prefix}_delta": _delta(mine, theirs),
+        }
+
     return {
         "shot_number_of":   f(of.shot_number) if of else None,
         "shot_number_tm":   f(tm.shot_number) if tm else None,
@@ -535,12 +599,16 @@ def _row(pair: Pair) -> Dict[str, Any]:
         "spin_quality_of":  of.spin_quality if of else None,
         "spin_snr_of":      f(of.spin_snr) if of else None,
         "spin_rejection_of": of.spin_rejection_reason if of else None,
-        "carry_of":         f(of.carry_yards) if of else None,
-        "carry_tm":         f(tm.carry_yards) if tm else None,
-        "carry_delta":      _delta(of.carry_yards if of else None,
-                                   tm.carry_yards if tm else None),
-        "match_quality":    pair.match_quality,
-        "notes":            pair.notes,
+        **_paired("club_path", "club_path_deg"),
+        **_paired("attack", "attack_angle_deg"),
+        **_paired("face_angle", "face_angle_deg"),
+        **_paired("face_to_path", "face_to_path_deg"),
+        **_paired("spin_axis", "spin_axis_deg"),
+        "carry_of": f(of.carry_yards) if of else None,
+        "carry_tm": f(tm.carry_yards) if tm else None,
+        "carry_delta": _delta(of.carry_yards if of else None, tm.carry_yards if tm else None),
+        "match_quality": pair.match_quality,
+        "notes": pair.notes,
     }
 
 
@@ -558,12 +626,17 @@ def write_comparison_csv(pairs: List[Pair], output: Path) -> None:
 # ---------------------------------------------------------------------------
 
 _DELTA_LABELS = [
-    ("ball_speed_delta", "ball speed",  "mph"),
-    ("club_speed_delta", "club speed",  "mph"),
-    ("launch_v_delta",   "launch V",    "deg"),
-    ("launch_h_delta",   "launch H",    "deg"),
-    ("spin_delta",       "spin",        "rpm"),
-    ("carry_delta",      "carry",       "yds"),
+    ("ball_speed_delta", "ball speed", "mph"),
+    ("club_speed_delta", "club speed", "mph"),
+    ("launch_v_delta", "launch V", "deg"),
+    ("launch_h_delta", "launch H", "deg"),
+    ("spin_delta", "spin", "rpm"),
+    ("carry_delta", "carry", "yds"),
+    ("club_path_delta", "club path", "deg"),
+    ("attack_delta", "attack angle", "deg"),
+    ("face_angle_delta", "face angle", "deg"),
+    ("face_to_path_delta", "face to path", "deg"),
+    ("spin_axis_delta", "spin axis", "deg"),
 ]
 
 

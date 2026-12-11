@@ -1,142 +1,139 @@
-"""Translate a Shot into a protocol-neutral ResolvedShot with provenance.
-
-This is the single place the measured-vs-estimated fallback table lives, so
-every simulator connector inherits identical fallback behavior. Codecs only
-serialize the ResolvedShot into their own wire format.
-"""
+"""Resolve simulator fields from the same labelled metric records the kiosk publishes."""
 
 import math
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
-from openflight.clubs import ClubType
-from openflight.clubs.physics import get_club_physics
-from openflight.launch_monitor import (
-    SPIN_CONFIDENCE_HIGH,
-    Shot,
+from openflight.launch_monitor import SPIN_CONFIDENCE_HIGH, Shot
+from openflight.numeric import finite as _finite
+from openflight.sim.types import (
+    IncompleteShotError,
+    PlayerState,
+    ResolvedShot,
+    UnmeasuredShotError,
 )
-from openflight.sim.types import IncompleteShotError, PlayerState, ResolvedShot
 
-# Temporary per-club spin model (rpm), used only when a measured spin is absent
-# or low-confidence. Slated for replacement by the shared ballistics spin model.
-SPIN_MODEL_RPM: Dict[ClubType, float] = {
-    ClubType.DRIVER: 2500.0,
-    ClubType.WOOD_3: 3000.0,
-    ClubType.WOOD_5: 3500.0,
-    ClubType.WOOD_7: 4000.0,
-    ClubType.HYBRID_3: 3500.0,
-    ClubType.HYBRID_5: 4000.0,
-    ClubType.HYBRID_7: 4500.0,
-    ClubType.HYBRID_9: 5000.0,
-    ClubType.IRON_2: 4000.0,
-    ClubType.IRON_3: 4500.0,
-    ClubType.IRON_4: 5000.0,
-    ClubType.IRON_5: 5500.0,
-    ClubType.IRON_6: 6000.0,
-    ClubType.IRON_7: 7000.0,
-    ClubType.IRON_8: 8000.0,
-    ClubType.IRON_9: 9000.0,
-    ClubType.PW: 9500.0,
-    ClubType.GW: 10000.0,
-    ClubType.SW: 10500.0,
-    ClubType.LW: 11000.0,
-    ClubType.UNKNOWN: 5000.0,
-}
+SIMULATORS_ACCEPT_MODEL_GEOMETRY = False
+SIMULATORS_ACCEPT_ESTIMATED = False
 
-_DEFAULT_SPIN_RPM = 5000.0
+MODEL_GEOMETRY = "model_geometry"
+ESTIMATED = "estimated"
+_PROVENANCE_ORDER = ("estimated", MODEL_GEOMETRY, "calculated", "measured")
+_REQUIRED = (
+    ("launch_vertical", "vertical launch"),
+    ("launch_horizontal", "horizontal launch"),
+    ("spin_rate", "spin"),
+    ("spin_axis", "spin axis"),
+)
 
 
-def _resolve_total_spin(shot: Shot) -> Tuple[float, str]:
-    """Measured spin if present and high-confidence, else the per-club model."""
-    if (
-        shot.spin_rpm is not None
-        and shot.spin_rpm > 0
-        and shot.spin_confidence is not None
-        and shot.spin_confidence >= SPIN_CONFIDENCE_HIGH
+def _sendable(entry: dict) -> bool:
+    if not _finite(entry.get("value")) or entry.get("frame") == "mixed":
+        return False
+    status = entry.get("status")
+    return (
+        status in ("measured", "calculated")
+        or (status == MODEL_GEOMETRY and SIMULATORS_ACCEPT_MODEL_GEOMETRY)
+        or (status == ESTIMATED and SIMULATORS_ACCEPT_ESTIMATED)
+    )
+
+
+def _measured_total_spin(shot: Shot, metrics: dict) -> Optional[Tuple[float, str]]:
+    """A sendable spin, with the published label and the OPS confidence gate intact."""
+    entry = metrics["spin_rate"]
+    if not _sendable(entry) or entry["value"] <= 0:
+        return None
+    if entry["status"] == "measured" and (
+        not _finite(shot.spin_confidence) or shot.spin_confidence < SPIN_CONFIDENCE_HIGH
     ):
-        return float(shot.spin_rpm), "measured"
-    return SPIN_MODEL_RPM.get(shot.club, _DEFAULT_SPIN_RPM), "estimated"
+        return None
+    return float(entry["value"]), entry["status"]
+
+
+def _missing_fields(metrics: dict, spin: Optional[tuple]) -> tuple[list, list, list]:
+    missing, geometry, estimated = [], [], []
+    for metric_id, name in _REQUIRED:
+        entry = metrics[metric_id]
+        if _sendable(entry) and (metric_id != "spin_rate" or spin is not None):
+            continue
+        status = entry.get("status")
+        if entry.get("frame") == "mixed":
+            missing.append(f"{name} (mixed horizontal frames)")
+        else:
+            missing.append(f"{name} (experimental)" if status == "experimental" else name)
+        if entry.get("value") is None:
+            continue
+        if status == MODEL_GEOMETRY:
+            geometry.append(name)
+        elif status == ESTIMATED:
+            why = entry.get("note") or entry.get("source") or "an input estimated"
+            estimated.append(f"{name} estimated ({why})")
+    return missing, geometry, estimated
+
+
+def _optional_metric(metrics: dict, metric_id: str, field: str, provenance: Dict[str, str]):
+    entry = metrics[metric_id]
+    if not _sendable(entry):
+        return None
+    if metric_id == "club_speed" and entry["value"] <= 0:
+        return None
+    provenance[field] = entry["status"]
+    return float(entry["value"])
+
+
+def _reject_non_finite(resolved: ResolvedShot) -> None:
+    for name, value in resolved.as_values().items():
+        if value is not None and not _finite(value):
+            raise IncompleteShotError(f"{name} is not finite")
 
 
 def resolve_shot(shot: Shot, player_state: PlayerState) -> ResolvedShot:
-    """Fill every simulator field from a Shot, applying the fallback table.
+    """Send only available, admitted records; refused shots consume no shot number.
 
-    Raises IncompleteShotError when ball speed is missing — the one field that
-    has no honest model. Allocates exactly one shot number per physical shot
-    (so all connectors share a number for the same shot).
+    Experimental values never pass either opt-in switch. Estimated and model-geometry
+    records retain their labels when explicitly enabled. No missing field is filled in.
     """
-    if shot.ball_speed_mph is None or shot.ball_speed_mph <= 0:
+    from openflight.strike_corroboration import accepted
+
+    if not accepted(shot):
+        raise IncompleteShotError("native strike is unconfirmed")
+    if not _finite(shot.ball_speed_mph) or shot.ball_speed_mph <= 0:
         raise IncompleteShotError("ball_speed_mph is required")
+    metrics = shot.to_dict()["metrics"]
+    spin = _measured_total_spin(shot, metrics)
+    missing, geometry, estimated = _missing_fields(metrics, spin)
+    if missing:
+        raise UnmeasuredShotError(missing, model_geometry=geometry, estimated=estimated)
 
-    provenance: Dict[str, str] = {"ball_speed": "measured"}
-
-    if shot.launch_angle_vertical is not None:
-        vla = float(shot.launch_angle_vertical)
-        provenance["vla"] = (
-            "estimated" if shot.launch_angle_vertical_source == "estimated" else "measured"
-        )
+    full = metrics.get("ball_speed_full", {})
+    if _sendable(full) and full["value"] > 0:
+        ball_speed = float(full["value"])
+        provenance: Dict[str, str] = {"ball_speed": full["status"]}
     else:
-        vla = get_club_physics(shot.club).optimal_launch_deg
-        provenance["vla"] = "estimated"
+        ball_speed = float(metrics["ball_speed"]["value"])
+        provenance = {"ball_speed": metrics["ball_speed"]["status"]}
 
-    if shot.launch_angle_horizontal is not None:
-        hla = float(shot.launch_angle_horizontal)
-        provenance["hla"] = (
-            "estimated" if shot.launch_angle_horizontal_source == "estimated" else "measured"
-        )
-    else:
-        hla = 0.0
-        provenance["hla"] = "estimated"
-
-    total_spin, spin_prov = _resolve_total_spin(shot)
+    vla = float(metrics["launch_vertical"]["value"])
+    hla = float(metrics["launch_horizontal"]["value"])
+    provenance["vla"] = metrics["launch_vertical"]["status"]
+    provenance["hla"] = metrics["launch_horizontal"]["status"]
+    total_spin, spin_prov = spin
     provenance["total_spin"] = spin_prov
-
-    if shot.spin_axis_deg is not None:
-        spin_axis = float(shot.spin_axis_deg)
-        axis_prov = "measured"
-    else:
-        spin_axis = 0.0
-        axis_prov = "estimated"
+    spin_axis = float(metrics["spin_axis"]["value"])
+    axis_prov = metrics["spin_axis"]["status"]
     provenance["spin_axis"] = axis_prov
 
     axis_rad = math.radians(spin_axis)
     back_spin = total_spin * math.cos(axis_rad)
     side_spin = total_spin * math.sin(axis_rad)
-    derived_prov = (
-        "measured" if (spin_prov == "measured" and axis_prov == "measured") else "estimated"
-    )
-    provenance["back_spin"] = derived_prov
-    provenance["side_spin"] = derived_prov
+    derived_prov = min((spin_prov, axis_prov), key=_PROVENANCE_ORDER.index)
+    provenance["back_spin"] = provenance["side_spin"] = derived_prov
 
-    # carry_spin_adjusted holds the server's committed carry (ballistic
-    # simulator, or the spin table when the simulator cannot run). The bare
-    # launch-angle table is only for shots that never went through finalization.
-    if shot.carry_spin_adjusted is not None:
-        carry = float(shot.carry_spin_adjusted)
-    else:
-        carry = float(shot.estimated_carry_yards)
-    # Carry is always model-derived (never directly observed), so "measured" here
-    # means launch-angle-informed: the carry model was driven by a measured launch
-    # angle rather than falling back to club-type defaults. The UI badge reflects
-    # that distinction, not a claim that carry itself was measured (PR #115 review #6).
-    provenance["carry"] = provenance["vla"]
-
-    if shot.club_speed_mph is not None and shot.club_speed_mph > 0:
-        club_speed = float(shot.club_speed_mph)
-        provenance["club_speed"] = "measured"
-    else:
-        club_speed = None
-        provenance["club_speed"] = "estimated"
-
-    if shot.club_path_deg is not None:
-        club_path = float(shot.club_path_deg)
-        provenance["club_path"] = "measured"
-    else:
-        club_path = 0.0
-        provenance["club_path"] = "estimated"
-
-    return ResolvedShot(
-        shot_number=player_state.next_shot_number(),
-        ball_speed_mph=float(shot.ball_speed_mph),
+    carry = _optional_metric(metrics, "carry", "carry", provenance)
+    club_speed = _optional_metric(metrics, "club_speed", "club_speed", provenance)
+    club_path = _optional_metric(metrics, "club_path", "club_path", provenance)
+    resolved = ResolvedShot(
+        shot_number=0,
+        ball_speed_mph=ball_speed,
         vla=vla,
         hla=hla,
         total_spin_rpm=total_spin,
@@ -149,3 +146,6 @@ def resolve_shot(shot: Shot, player_state: PlayerState) -> ResolvedShot:
         club_speed_mph=club_speed,
         provenance=provenance,
     )
+    _reject_non_finite(resolved)
+    resolved.shot_number = player_state.next_shot_number()
+    return resolved

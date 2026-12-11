@@ -39,12 +39,12 @@ The UI is at **`http://localhost:8080`** on the Pi, or
     ```bash
     scripts/start-kiosk.sh \
       --iwr6843 \
-      --radar-port /dev/ttyAMA0 \
-      --iwr6843-tee-m 1.575 \
-      --iwr6843-net-m 4.6
+      --radar-port /dev/ttyAMA0
     ```
 
-    The geometry values are examples. **Measure your own** — see
+    The ball box, the aim and the ranges come from the unit's
+    [setup record](../reference/configuration.md#configopenflightsetupjson),
+    which the setup screen writes; they are not flags. See
     [mounting and geometry](../iwr6843/mounting.md).
 
 === "Swing speed only"

@@ -20,7 +20,6 @@ For the complete flag list, see the [CLI reference](../reference/cli.md).
 | --- | --- | --- |
 | **Standard** | `scripts/start-kiosk.sh` | OPS243 + sound trigger |
 | **With angle radar** | `… --iwr6843 --radar-port /dev/ttyAMA0` | + IWR6843 on USB, OPS243 on UART |
-| **Self-trigger** (experimental) | `… --iwr6843 --iwr6843-self-trigger` | IWR6843 + OPS243, no sound detector |
 | **Swing speed** | `… --swing-speed` | OPS243 only — no ball, no trigger |
 | **Mock** | `… --mock` | Nothing |
 | **Mock swing speed** | `… --mock-swing-speed` | Nothing |
@@ -44,15 +43,16 @@ on the Pi GPIO UART — the IWR6843 needs the USB bus.
 scripts/start-kiosk.sh \
   --iwr6843 \
   --radar-port /dev/ttyAMA0 \
-  --iwr6843-tee-m 1.575 \
-  --iwr6843-net-m 4.6 \
   --iwr6843-ball-height-m 0.040
 ```
 
-!!! warning "Measure your own geometry"
+!!! note "The setup is not a flag"
 
-    The distances above are examples from one rig. Wrong geometry silently
-    corrupts the launch angle rather than failing loudly. See
+    The radar's placement comes from the enclosure's rig file. The ball box, the
+    aim, the resting ball's range and the net range come from the unit's
+    [setup record](../reference/configuration.md#configopenflightsetupjson),
+    which the setup screen writes. Without a ball range each shot is ranged from
+    its own capture; see
     [mounting and geometry](../iwr6843/mounting.md#measure-the-geometry).
 
 Add `--inclinometer` if you have fitted the LIS3DH, so enclosure tilt is
@@ -95,8 +95,8 @@ simulated battery. See
 | `--no-logging` | Disable session logging entirely |
 | `--sim` | Enable simulator connectors from `config/sim.json` |
 | `--battery <provider>` | Show battery and external-power status |
-| `--debug` | Verbose FFT/CFAR output; with `--iwr6843` also saves each shot's radar dump, so wait 7-9 s between shots while it offloads ([keep it on while testing](../iwr6843/verify.md#keep-debug-on-while-testing)) |
-| `--no-ballistics` | Use the legacy carry table instead of the RK4 simulator |
+| `--debug` | Verbose FFT/CFAR output |
+| `--no-ballistics` | Disable the RK4 simulator: carry is not measured |
 | `--dry-run` | Print the command the script would run, then exit |
 
 `--dry-run` is the quickest way to see exactly what `start-kiosk.sh` will
@@ -112,11 +112,6 @@ name.
 | `sound` | ~10 µs | Hardware: SEN-14262 `GATE` → `HOST_INT`. What production uses. |
 | `speed` | ~5–6 ms | Radar speed detection initiates the capture. Min ball speed rises to 35 mph. |
 | `hardware` | — | Opt-in: the OPS243's internal speed trigger starts the capture. Needs firmware v1.3.2+; see the [internal hardware trigger guide](../hardware-trigger.md). |
-
-With `--iwr6843-self-trigger` (on top of `--trigger sound`, the default) the
-IWR6843 firmware decides when the shot happened and the Pi sends `S!` to the
-OPS243, so no sound detector is needed. It is experimental; see
-[Builds without a sound detector](../iwr6843/wiring.md#without-a-sound-detector-self-trigger).
 
 ## Running as a service
 

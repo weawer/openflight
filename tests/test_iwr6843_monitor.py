@@ -1322,7 +1322,7 @@ def test_firmware_tracked_cells_are_read_first(tmp_path):
     radar = SparseRadar(b"full", tracked=(b"tracked", 2.5, _ONBOARD), sparse=(b"sparse", 1.0))
     monitor = _monitor(tmp_path, radar)
 
-    raw, noise, track = monitor._read_capture()  # pylint: disable=protected-access
+    raw, noise, track, timing = monitor._read_capture()  # pylint: disable=protected-access
 
     assert (raw, noise, track) == (b"tracked", 2.5, _ONBOARD)
     assert radar.calls == ["l3track"]
@@ -1335,7 +1335,7 @@ def test_old_firmware_turns_onboard_tracking_off_for_the_session(tmp_path):
     first = monitor._read_capture()  # pylint: disable=protected-access
     second = monitor._read_capture()  # pylint: disable=protected-access
 
-    assert first == (b"s", 1.0, None) == second
+    assert first == (b"s", 1.0, None, None) == second
     assert monitor.onboard_tracking is False
     assert radar.calls == ["l3track", "l3sparse", "l3sparse"]
 
@@ -1345,7 +1345,7 @@ def test_firmware_refusal_falls_back_to_host_planned_cells(tmp_path):
     radar = SparseRadar(b"full", tracked=None, sparse=(b"s", 1.0))
     monitor = _monitor(tmp_path, radar)
 
-    assert monitor._read_capture() == (b"s", 1.0, None)  # pylint: disable=protected-access
+    assert monitor._read_capture() == (b"s", 1.0, None, None)  # pylint: disable=protected-access
     assert monitor.onboard_tracking is True
     assert radar.calls == ["l3track", "l3sparse"]
 
@@ -1354,17 +1354,38 @@ def test_full_dump_is_the_last_resort(tmp_path):
     radar = SparseRadar(_raw_dump(), tracked=None, sparse=None)
     monitor = _monitor(tmp_path, radar)
 
-    raw, noise, track = monitor._read_capture()  # pylint: disable=protected-access
+    raw, noise, track, timing = monitor._read_capture()  # pylint: disable=protected-access
 
     assert raw == _raw_dump() and noise is None and track is None
+    assert timing is None, "this radar cannot time its reads"
     assert radar.calls == ["l3track", "l3sparse", "l3dump"]
+
+
+def test_a_full_dump_carries_its_transfer_timing_when_the_radar_keeps_it(tmp_path):
+    """Only the full ring is timed (read_dump_timed); cells come back untimed."""
+    from openflight.iwr6843.driver import DumpTransferTiming  # noqa: PLC0415
+
+    timing = DumpTransferTiming(request_written_ns=1, first_byte_ns=2, last_byte_ns=3)
+
+    class TimedRadar(SparseRadar):
+        def read_dump_timed(self):
+            self.calls.append("l3dump")
+            return self.raw, timing
+
+    radar = TimedRadar(_raw_dump(), tracked=None, sparse=None)
+    monitor = _monitor(tmp_path, radar)
+
+    raw, noise, track, got = monitor._read_capture()  # pylint: disable=protected-access
+
+    assert raw == _raw_dump() and noise is None and track is None
+    assert got is timing
 
 
 def test_onboard_tracking_off_skips_l3track(tmp_path):
     radar = SparseRadar(b"full", tracked=(b"t", 1.0, _ONBOARD), sparse=(b"s", 1.0))
     monitor = _monitor(tmp_path, radar, onboard=False)
 
-    assert monitor._read_capture() == (b"s", 1.0, None)  # pylint: disable=protected-access
+    assert monitor._read_capture() == (b"s", 1.0, None, None)  # pylint: disable=protected-access
     assert radar.calls == ["l3sparse"]
 
 
@@ -1709,9 +1730,21 @@ def test_tee_band_is_on_at_the_firmware_default_width_by_default(tmp_path):
         monitor.stop()
 
 
+def _reference_board_calibration() -> BoardCalibration:
+    """The shipped reference with a rig's radar height, as the server builds it: the
+    height comes only from the enclosure's rig file (calibration.radar_height_m)."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    from openflight.iwr6843.calibration import Calibration  # noqa: PLC0415
+
+    cal = Calibration.load("config/iwr6843_calibration_reference.json")
+    cal = replace(cal, meta={**cal.meta, "radar_height_m": 0.229})
+    return BoardCalibration.from_calibration(cal)
+
+
 def test_board_calibration_is_sent_after_band_and_ball_snr_before_the_trigger(tmp_path):
     radar = TeeBandRadar(_raw_dump())
-    board = BoardCalibration.from_file("config/iwr6843_calibration_reference.json")
+    board = _reference_board_calibration()
     monitor = _tee_band_monitor(tmp_path, radar, board_calibration=board)
     monitor.start(armed=False)
     try:
@@ -1736,7 +1769,7 @@ def test_no_calibration_sends_identity_so_a_restart_clears_it(tmp_path):
 
 def test_old_firmware_refusing_a_real_calibration_warns_doubts_and_continues(tmp_path, caplog):
     radar = TeeBandRadar(_raw_dump(), cal_supported=False)
-    board = BoardCalibration.from_file("config/iwr6843_calibration_reference.json")
+    board = _reference_board_calibration()
     monitor = _tee_band_monitor(tmp_path, radar, board_calibration=board)
     with caplog.at_level(logging.WARNING, logger="openflight.iwr6843.monitor"):
         monitor.start(armed=False)
@@ -2176,3 +2209,279 @@ def test_a_capture_without_a_fire_record_has_none(tmp_path, raw):
         assert capture.fire_record is None
     finally:
         monitor.stop()
+
+
+def test_capture_monitor_force_closes_serial_when_dump_never_finishes(tmp_path, monkeypatch):
+    """A stuck dump must not keep the CLI port owned; no command is sent into it."""
+    from openflight.iwr6843 import monitor as monitor_module
+
+    monkeypatch.setattr(monitor_module, "_GRACEFUL_DUMP_SHUTDOWN_S", 0.05)
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+
+    class StuckRadar(FakeRadar):
+        def __init__(self, raw):
+            super().__init__(raw)
+            self.read_started = threading.Event()
+            self.port_closed = threading.Event()
+
+        def read_dump(self):
+            self.read_started.set()
+            self.port_closed.wait(timeout=2.0)
+            raise OSError("port closed during dump")
+
+        def close(self):
+            super().close()
+            self.port_closed.set()
+
+    radar = StuckRadar(_raw_dump())
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=radar,
+        button_factory=FakeButton,
+    )
+    monitor.start()
+    assert monitor.notify_trigger(time.time())
+    assert radar.read_started.wait(timeout=0.5)
+
+    monitor.stop()
+
+    assert radar.shutdown_events == ["close"]
+    assert radar.closed
+
+
+def test_trigger_observers_can_be_added_and_removed_after_start(tmp_path):
+    """The OPS trigger listens to BCM17 through the IWR monitor's edges."""
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    observed = []
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(_raw_dump()),
+        button_factory=FakeButton,
+    )
+    monitor.start()
+
+    monitor.add_trigger_observer(observed.append)
+    monitor.add_trigger_observer(observed.append)
+    assert monitor.notify_trigger(10.0)
+    monitor.remove_trigger_observer(observed.append)
+    monitor.remove_trigger_observer(observed.append)
+    assert monitor.capture_for_shot(10.0, timeout_s=1.0) is not None
+    assert monitor.notify_trigger(20.0)
+
+    assert observed == [10.0]
+    monitor.stop()
+
+
+def test_observers_hear_every_edge_while_the_iwr_is_dumping(tmp_path):
+    """A false edge's 7 s IWR dump must not hide the real impact from the camera."""
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+
+    class BlockingRadar(FakeRadar):
+        def __init__(self, raw):
+            super().__init__(raw)
+            self.read_started = threading.Event()
+            self.release_read = threading.Event()
+            self.reads = 0
+
+        def read_dump(self):
+            self.reads += 1
+            self.read_started.set()
+            self.release_read.wait(timeout=2.0)
+            return self.raw
+
+    radar = BlockingRadar(_raw_dump())
+    observed = []
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=radar,
+        button_factory=FakeButton,
+        trigger_observers=[observed.append],
+    )
+    monitor.start()
+
+    assert monitor.notify_trigger(100.0)
+    assert radar.read_started.wait(timeout=0.5)
+    # busy: the IWR skips these, the camera still hears the ones 0.1 s apart
+    assert not monitor.notify_trigger(100.05)
+    assert not monitor.notify_trigger(102.5)
+    assert not monitor.notify_trigger(102.55)
+    radar.release_read.set()
+
+    assert monitor.capture_for_shot(100.0, timeout_s=1.0).trigger_timestamp == 100.0
+    assert observed == [100.0, 102.5]
+    assert radar.reads == 1
+    monitor.stop()
+
+
+def _partial_failure(raw: bytes, kept: int):
+    from openflight.iwr6843.driver import IWR6843DumpRecoveryError  # noqa: PLC0415
+
+    return IWR6843DumpRecoveryError(
+        f"IWR6843 dump ended early ({kept} of {len(raw)} bytes)", raw[:kept]
+    )
+
+
+def test_a_dump_that_ended_early_is_saved_as_a_partial_file(tmp_path):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    raw = _raw_dump()
+    kept = len(raw) - 100
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(b"", error=_partial_failure(raw, kept)),
+        button_factory=FakeButton,
+        save_dumps=True,
+    )
+    monitor.start()
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+    monitor.stop()
+
+    assert capture is not None and not capture.valid
+    assert capture.raw is None and capture.path is None  # never a complete dump
+    assert "ended early" in capture.error
+    assert capture.partial_path.name.endswith(".partial.l3dump")
+    assert capture.partial_path.parent == tmp_path / "dumps"
+    assert capture.partial_path.read_bytes() == raw[:kept]
+    assert capture.partial_capture == {
+        "path": str(capture.partial_path),
+        "bytes": kept,
+        "expected_bytes": len(raw),
+        "complete": False,
+    }
+
+
+def test_a_failed_transfer_hands_its_bytes_to_the_runtime_with_or_without_saving(tmp_path):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    raw = _raw_dump()
+    kept = len(raw) - 100
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(b"", error=_partial_failure(raw, kept)),
+        button_factory=FakeButton,
+    )
+    monitor.start()
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+    monitor.stop()
+
+    assert not capture.valid and capture.raw is None
+    assert capture.partial_raw == raw[:kept]
+    assert "partial_raw" not in repr(capture)
+
+
+def test_partial_bytes_are_counted_but_not_written_without_saved_dumps(tmp_path):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    raw = _raw_dump()
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(b"", error=_partial_failure(raw, 10)),  # not even a whole header
+        button_factory=FakeButton,
+    )
+    monitor.start()
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+    monitor.stop()
+
+    assert capture.partial_path is None
+    assert capture.partial_capture == {
+        "path": None,
+        "bytes": 10,
+        "expected_bytes": None,
+        "complete": False,
+    }
+    assert not (tmp_path / "dumps").exists()
+
+
+def test_a_failure_with_no_bytes_records_no_partial_capture(tmp_path):
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        radar=FakeRadar(b"", error=_partial_failure(b"", 0)),
+        button_factory=FakeButton,
+        save_dumps=True,
+    )
+    monitor.start()
+    edge = time.time()
+    assert monitor.notify_trigger(edge)
+    capture = monitor.capture_for_shot(edge, timeout_s=1.0)
+    monitor.stop()
+
+    assert capture.partial_capture is None
+    assert capture.partial_raw is None
+    assert list((tmp_path / "dumps").iterdir()) == []
+
+
+def test_the_monitor_reads_dumps_through_its_own_serial_process(tmp_path, monkeypatch):
+    import functools  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from openflight.iwr6843 import monitor as monitor_module  # noqa: PLC0415
+    from openflight.iwr6843.serial_process import IWR6843SerialProcess  # noqa: PLC0415
+    from tests import iwr6843_line_rate_fake as line  # noqa: PLC0415
+
+    opened = []
+
+    def serial_process(port=None):
+        process = IWR6843SerialProcess(
+            port=port,
+            radar_factory=line.FACTORY,
+            factory_kwargs={"frames": 4},
+            popen=functools.partial(subprocess.Popen, cwd=Path(__file__).resolve().parents[1]),
+        )
+        opened.append(process)
+        return process
+
+    monkeypatch.setattr(monitor_module, "IWR6843SerialProcess", serial_process)
+    config = tmp_path / "radar.cfg"
+    config.write_text("sensorStart\n", encoding="utf-8")
+    monitor = IWR6843CaptureMonitor(
+        config_path=config,
+        output_dir=tmp_path / "dumps",
+        port="/dev/fake-iwr6843",
+        button_factory=FakeButton,
+        save_dumps=True,
+    )
+    try:
+        monitor.start()
+        assert opened and opened[0].pid != os.getpid()
+        assert monitor.port == "/dev/fake-iwr6843"
+        assert monitor.ready_snapshot()["serial_open"]
+        edge = time.time()
+        edge_mono_ns = time.monotonic_ns()
+        assert monitor.notify_trigger(edge)
+
+        capture = monitor.capture_for_shot(edge, timeout_s=15.0)
+        returned_mono_ns = time.monotonic_ns()
+    finally:
+        monitor.stop()
+
+    assert capture is not None and capture.valid, capture.error if capture else None
+    assert capture.raw == line.make_dump(4)
+    assert capture.path.read_bytes() == capture.raw
+    assert capture.uart_transport_duration_ns > 0
+    # the serial process's marks are absolute on this process's monotonic clock
+    timing = capture.dump_transfer_timing
+    assert timing is not None
+    assert edge_mono_ns <= timing.request_written_ns <= timing.cli_ready_ns <= returned_mono_ns
+    assert not monitor.ready_snapshot()["serial_open"]

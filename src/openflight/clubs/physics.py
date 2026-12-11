@@ -17,10 +17,9 @@ class ClubPhysics:
     optimal_launch_deg and average_ball_speed_mph are the original TrackMan
     baseline launch angle and amateur ball speed. launch_deg_per_mph adjusts
     launch relative to that speed: slower shots launch higher, faster shots lower.
-    typical_spin_rpm holds the TrackMan PGA Tour spin averages used by ballistics
-    as a fallback when measured spin is missing or has low confidence.
-    optimal_smash is the shared ball_speed / club_speed reference for launch
-    estimation and the carry table adjustment.
+    typical_spin_rpm is a club-typical spin for research scripts; no shot uses it
+    (nothing is filled in, owner decision 1, 25 Oct 2026).
+    optimal_smash is the optimal ball_speed / club_speed ratio for launch estimation.
     optimal_spin_multiplier scales the speed-dependent driver spin baseline for
     each club; irons and wedges need more spin. UNKNOWN keeps the baseline (1.0).
     """
@@ -100,6 +99,21 @@ CLUB_PHYSICS: Mapping[ClubType, ClubPhysics] = MappingProxyType(
     }
 )
 
+# PGA Tour averages from TrackMan's attack-angle article: driver -0.9 deg, 6-iron -3.7 deg.
+_MOCK_ATTACK_ANCHORS = ((ClubType.DRIVER, -0.9), (ClubType.IRON_6, -3.7))
+
+
+def mock_attack_angle_mean_deg(club) -> float:
+    """A simulated shot's typical attack angle: linear in loft, wedges held at the 9-iron's."""
+    if not isinstance(club, ClubType) or club is ClubType.UNKNOWN:
+        return SHOT_SIMULATION_DEFAULTS.angle_of_attack_mean_deg
+    (low_club, low_aoa), (high_club, high_aoa) = _MOCK_ATTACK_ANCHORS
+    low_loft = CLUB_PHYSICS[low_club].nominal_loft_deg
+    high_loft = CLUB_PHYSICS[high_club].nominal_loft_deg
+    loft = min(CLUB_PHYSICS[club].nominal_loft_deg, CLUB_PHYSICS[ClubType.IRON_9].nominal_loft_deg)
+    return low_aoa + (high_aoa - low_aoa) * (loft - low_loft) / (high_loft - low_loft)
+
+
 CLUB_SIMULATION_PROFILES: Mapping[ClubType, ClubSimulationProfile] = MappingProxyType(
     {
         ClubType.DRIVER: ClubSimulationProfile(12, 1.45, 2700, 400, 2.0),
@@ -124,6 +138,18 @@ CLUB_SIMULATION_PROFILES: Mapping[ClubType, ClubSimulationProfile] = MappingProx
         ClubType.LW: ClubSimulationProfile(5, 1.18, 10200, 1000, 4.0),
         ClubType.UNKNOWN: ClubSimulationProfile(15, 1.35, 5000, 800, 3.0),
     }
+)
+
+
+# The one club-typical spin table. No shot uses it any more (owner decision 1, 25 Oct
+# 2026); research scripts do. The values are rounded and do not match TrackMan's
+# published figures, so they are labelled an estimate.
+CLUB_TYPICAL_SPIN_RPM: Mapping[ClubType, float] = MappingProxyType(
+    {club: physics.typical_spin_rpm for club, physics in CLUB_PHYSICS.items()}
+)
+CLUB_TYPICAL_SPIN_LABEL = (
+    "club-typical estimate (source: OpenFlight club table, rounded values first described "
+    "as TrackMan PGA Tour averages; not a published table)"
 )
 
 

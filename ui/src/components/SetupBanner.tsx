@@ -33,7 +33,7 @@ export function SetupBanner({ status }: SetupBannerProps) {
   if (status.state === 'locked' && status.range_m !== null) {
     headline = t('setup.ballAt', { range: status.range_m.toFixed(2) });
     const cm = String(Math.abs(status.move_cm ?? 0));
-    const direction = (status.move_cm ?? 0) > 0 ? t('setup.closer') : t('setup.back');
+    const direction = (status.move_cm ?? 0) > 0 ? t('setup.closer') : t('setup.moveBack');
     if (status.label === 'ideal') {
       detail = t('setup.ready');
     } else if (status.ok) {

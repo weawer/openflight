@@ -275,6 +275,9 @@ sudo systemctl restart openflight
 
 </details>
 
+Radar port detection, restart limits and updating a unit installed before
+October 2026 are covered in [Auto-start](auto-start.md).
+
 ## Running OpenFlight
 
 ### Kiosk Mode (Fullscreen — Recommended)
@@ -324,6 +327,13 @@ uv run python scripts/hardware-test/diagnose.py
 uv run python scripts/hardware-test/diagnose.py --ops-port /dev/ttyAMA0
 ```
 
+The server and kiosk look for the OPS243 on USB, then on the GPIO UART
+(`/dev/ttyAMA0`). `No OPS243 radar found on USB or on the GPIO UART` lists each
+UART it tried and why it failed; the diagnose command above checks the UART
+wiring step by step. `... and no GPIO UART was available to probe` means UART0
+is not enabled, or the kernel console owns it
+([UART guide, step 3](../build/ops243-uart.md#3-prepare-the-pi-uart)).
+
 ### Sound Trigger Not Working
 
 See the [Sound Trigger Wiring Guide — Troubleshooting](../build/sound-trigger.md#troubleshooting).
@@ -357,7 +367,7 @@ sudo systemctl status openflight --no-pager   # "activating (auto-restart)" = lo
 journalctl -u openflight -n 40 --no-pager     # the recovery hint is printed here
 ```
 
-Fix whatever the journal reports, or `sudo systemctl disable openflight` if
+Fix whatever the journal reports, or `sudo systemctl disable --now openflight` if
 you launch from the desktop instead. Current launchers refuse to start while
 another instance holds `/tmp/openflight-kiosk-<port>.lock` (exit code 3) and
 only ever stop the browser they started, so an old unit file is the one thing

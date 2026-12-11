@@ -1,8 +1,14 @@
-"""Tests for the ball-speed cosine correction."""
+"""Tests for the experimental ball-speed projection candidate."""
+
+import json
 
 import pytest
 
-from openflight.speed_correction import correct_ball_speed, radial_speed_factor
+from openflight.speed_correction import (
+    correct_ball_speed,
+    evaluate_experimental_total_speed,
+    radial_speed_factor,
+)
 
 D_FT = 5.0
 H_FT = -4.0 / 12.0
@@ -53,3 +59,89 @@ class TestCorrectBallSpeed:
         true_speed = correct_ball_speed(108.0, 19.0, D_FT, H_FT)
         radial = true_speed * radial_speed_factor(19.0, true_speed, D_FT, H_FT)
         assert radial == pytest.approx(108.0, abs=0.15)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"launch_angle_vertical_deg": None}, "finite"),
+        ({"launch_angle_vertical_deg": float("nan")}, "finite"),
+        ({"launch_angle_vertical_source": "estimated"}, "measured"),
+        ({"launch_angle_vertical_source": "fallback"}, "measured"),
+        ({"ops_radial_speed_mph": 0.0}, "positive"),
+        ({"ops_ball_distance_ft": None}, "finite"),
+        ({"window_ms": 251.0}, "window"),
+    ],
+)
+def test_candidate_withholds_invalid_or_fallback_inputs(overrides, reason):
+    inputs = {
+        "ops_radial_speed_mph": 108.0,
+        "launch_angle_vertical_deg": 19.0,
+        "launch_angle_vertical_source": "radar",
+        "ops_ball_distance_ft": D_FT,
+        "ball_above_ops_ft": H_FT,
+        "geometry_source": "ops_measured",
+    }
+    inputs.update(overrides)
+    result = evaluate_experimental_total_speed(**inputs)
+    assert result["status"] == "withheld"
+    assert result["value_mph"] is None
+    assert reason in result["reason"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_available_candidate_retains_unvalidated_model_inputs():
+    result = evaluate_experimental_total_speed(
+        108.0, 19.0, "camera", D_FT, H_FT, geometry_source="ops_measured"
+    )
+    assert result["status"] == "available"
+    assert result["value_mph"] > 108.0
+    assert result["validation"] == "unvalidated"
+    assert result["inputs"]["ops_radial_speed_mph"] == 108.0
+    assert any("co-temporal" in assumption for assumption in result["assumptions"])
+
+
+class TestOpsOwnPosition:
+    """The cosine candidate uses where the OPS sits, not the IWR."""
+
+    LATERAL_FT = 0.085 * 3.28084
+
+    def test_a_lateral_offset_foreshortens_the_line_of_sight(self):
+        import math  # noqa: PLC0415
+
+        launch, distance_ft, above_ft = 15.0, 4.2, -0.09
+        factor = radial_speed_factor(
+            launch, 100.0, distance_ft, above_ft, window_ms=0.0, ball_lateral_ft=self.LATERAL_FT
+        )
+        expected = (
+            math.cos(math.radians(launch)) * distance_ft + math.sin(math.radians(launch)) * above_ft
+        ) / math.sqrt(self.LATERAL_FT**2 + distance_ft**2 + above_ft**2)
+
+        assert factor == pytest.approx(expected)
+        assert factor < radial_speed_factor(launch, 100.0, distance_ft, above_ft, window_ms=0.0)
+
+    def test_no_lateral_offset_keeps_the_historical_model(self):
+        assert radial_speed_factor(19.0, 110.0, 5.0, -1 / 3) == radial_speed_factor(
+            19.0, 110.0, 5.0, -1 / 3, ball_lateral_ft=0.0
+        )
+
+    def test_rig_offsets_are_measured_ops_geometry(self):
+        result = evaluate_experimental_total_speed(
+            108.0,
+            19.0,
+            "radar",
+            4.2,
+            -0.09,
+            geometry_source="ops_rig_offsets",
+            ops_ball_lateral_ft=self.LATERAL_FT,
+        )
+
+        assert result["status"] == "available"
+        assert result["inputs"]["ops_ball_lateral_ft"] == pytest.approx(self.LATERAL_FT)
+        assert result["validation"] == "unvalidated"
+        assert (
+            result["value_mph"]
+            > evaluate_experimental_total_speed(
+                108.0, 19.0, "radar", 4.2, -0.09, geometry_source="ops_rig_offsets"
+            )["value_mph"]
+        )

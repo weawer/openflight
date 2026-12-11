@@ -7,7 +7,10 @@ the processed speed timeline, and spin detection results.
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    from .motion_tracks import DopplerMotion
 
 from ..launch_monitor import SPIN_CONFIDENCE_RELIABLE, compute_smash_factor
 
@@ -41,6 +44,8 @@ class IQCapture:
     trigger_timestamp: Optional[float] = None
     trigger_timestamp_source: Optional[str] = None
     clock_sync_offset_s: Optional[float] = None
+    capture_id: Optional[str] = None
+    trigger_type: Optional[str] = None  # configured mode, not proof of physical contact
 
     def __post_init__(self) -> None:
         """Infer the hardware trigger epoch when first-byte timing is available."""
@@ -171,7 +176,7 @@ class ImpactEstimate:
     """
     Capture-relative estimate of when ball strike occurred.
 
-    The OPS hardware trigger remains the fallback. When the speed timeline has a
+    A configured sound capture can supply a separate fallback. When the timeline has a
     clear club-to-ball transition, the midpoint between the last club-like frame
     and first ball-like frame is a better impact instant for K-LD7 correlation.
     """
@@ -357,6 +362,8 @@ class ProcessedCapture:
     spin: Optional[SpinResult] = None
     capture: Optional[IQCapture] = None
     impact: Optional[ImpactEstimate] = None
+    processor_config: Optional[dict] = None
+    motion: Optional["DopplerMotion"] = None
 
     @property
     def impact_timestamp_ms(self) -> Optional[float]:
@@ -370,7 +377,7 @@ class ProcessedCapture:
 
     @property
     def smash_factor(self) -> Optional[float]:
-        """Ball speed / club speed ratio; None if above MAX_SMASH_FACTOR."""
+        """Ball speed / club speed ratio when both readings give a plausible result."""
         return compute_smash_factor(self.ball_speed_mph, self.club_speed_mph)
 
     @property

@@ -57,6 +57,11 @@
 #define L3_DUMP_VERSION_CAPTURE_TEMPERATURE 7
 #define L3_DUMP_VERSION_CLUTTER 10
 #define L3_DUMP_VERSION_FIRE 11
+/* Reserved for the observed-evidence layout (capture evidence block, frame records,
+ * trailer) that integration/fusion numbered 8/9, which here are the retention
+ * report. Not emitted by this firmware yet; dump.py builds and reads it. */
+#define L3_DUMP_VERSION_EVIDENCE_TEMPERATURE 12
+#define L3_DUMP_VERSION_EVIDENCE 13
 #define L3_SAMPLE_INT16_IQ  0
 #define L3_SAMPLE_RANGE_FFT_IQ16 1
 #define L3_SAMPLE_RANGE_FFT_IQ16_WINDOWED 2

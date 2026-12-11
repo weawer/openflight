@@ -1,6 +1,11 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 
-export function rowOverflowsWidth(row: HTMLElement, slop = 1): boolean {
+/** Pixels a fitted row keeps spare at its right edge: kiosk font rendering can differ by a pixel or two. */
+export const FIT_MARGIN_PX = 4;
+/** A caption may shrink the values for height, never below this share of their fitted size. */
+const HEIGHT_FIT_FLOOR = 0.6;
+
+export function rowOverflowsWidth(row: HTMLElement, slop = 1, margin = 0): boolean {
   if (row.scrollWidth > row.clientWidth + slop) {
     return true;
   }
@@ -16,7 +21,7 @@ export function rowOverflowsWidth(row: HTMLElement, slop = 1): boolean {
     const ink = range.getBoundingClientRect();
     const childBox = child.getBoundingClientRect();
     const right = Math.max(childBox.right, ink.right || 0);
-    if (right > box.right + slop) {
+    if (right > box.right - margin + slop) {
       return true;
     }
     const next = children[index + 1];
@@ -27,7 +32,21 @@ export function rowOverflowsWidth(row: HTMLElement, slop = 1): boolean {
   return false;
 }
 
-/** One size for every row: the CSS ceiling, or smaller if the widest row still overflows. */
+type CardBox = { scrollHeight: number; clientHeight: number };
+
+function cardOf(row: HTMLElement): CardBox | null {
+  const closest = (row as { closest?: (selector: string) => unknown }).closest;
+  if (typeof closest !== 'function') {
+    return null;
+  }
+  return (closest.call(row, '.metric-card') as CardBox | null) ?? null;
+}
+
+/**
+ * One size for every row: the CSS ceiling, or smaller if the widest row still
+ * overflows. If a caption then overflows its tile's height, the values shrink
+ * further, down to ``HEIGHT_FIT_FLOOR`` of their fitted size.
+ */
 export function applySharedFitFontSize(rows: HTMLElement[], minPx = 12): void {
   if (rows.length === 0) {
     return;
@@ -39,37 +58,48 @@ export function applySharedFitFontSize(rows: HTMLElement[], minPx = 12): void {
   if (!Number.isFinite(maxPx) || maxPx <= 0 || rows.some((row) => row.clientWidth <= 0)) {
     return;
   }
+  const cards = rows.map(cardOf).filter((card): card is CardBox => card !== null);
 
   const apply = (px: number) => {
     for (const row of rows) {
       row.style.fontSize = `${px}px`;
     }
   };
-  const fits = (px: number) => {
+  const widthFits = (px: number) => {
     apply(px);
-    return rows.every((row) => !rowOverflowsWidth(row));
+    return rows.every((row) => !rowOverflowsWidth(row, 0, FIT_MARGIN_PX));
+  };
+  const heightFits = () => cards.every((card) => card.scrollHeight <= card.clientHeight + 1);
+  const bothFit = (px: number) => widthFits(px) && heightFits();
+  const largest = (low: number, high: number, fits: (px: number) => boolean) => {
+    let best = low;
+    for (let step = 0; step < 14; step += 1) {
+      const mid = (low + high) / 2;
+      if (fits(mid)) {
+        best = mid;
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    return best;
   };
 
-  if (fits(maxPx)) {
+  let size = widthFits(maxPx) ? maxPx : largest(minPx, maxPx, widthFits);
+  apply(size);
+  if (cards.length && !heightFits()) {
+    const floor = Math.max(minPx, size * HEIGHT_FIT_FLOOR);
+    if (bothFit(floor)) {
+      size = bothFit(size) ? size : largest(floor, size, bothFit);
+    }
+  }
+  if (size === maxPx) {
     for (const row of rows) {
       row.style.fontSize = '';
     }
     return;
   }
-
-  let low = minPx;
-  let high = maxPx;
-  let best = minPx;
-  for (let step = 0; step < 14; step += 1) {
-    const mid = (low + high) / 2;
-    if (fits(mid)) {
-      best = mid;
-      low = mid;
-    } else {
-      high = mid;
-    }
-  }
-  apply(best);
+  apply(size);
 }
 
 /**

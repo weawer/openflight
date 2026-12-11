@@ -682,10 +682,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`GET` reads the current tilt). The Pi recomputes tilt and roll from the
   gravity vector, rejects unstable or inconsistent measurements, subtracts the
   enclosure LIS3DH pitch when it is enabled, applies the tilt immediately and
-  saves it to `~/.config/openflight/iwr6843_phone_orientation.json`. At startup
-  `--iwr6843-tilt-deg` wins over the saved phone calibration, which wins over
-  the calibration JSON. This is the first BLE command that writes persisted
-  configuration; see
+  saves it to `~/.config/openflight/iwr6843_phone_orientation.json` on integrations
+  without a rig file. A kiosk using a rig file takes tilt from that file. See
   [Security and scope](ios-ble.md#security-and-scope).
 - **Help Needed page** listing the testing and development work that would help
   most: the IWR6843 self-trigger, TrackMan 4 comparison sessions, cheaper
@@ -702,6 +700,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firmware updates; see
   [OPS243 internal trigger and firmware updates](reference/ops243-firmware-history.md).
 
+### Fixed
+- Admit the rebuilt IWR RAM clock package that preserves a self-trigger's
+  existing freeze, and bind collectors to the selected reviewed image.
+- Preserve the original spin observation's confidence and source when a collision
+  estimate replaces it; never restore a model's confidence as radar confidence.
+- Integrate the conditional head model exactly at the OPS reading time, including
+  zero turn rate and backward propagation, without changing its observed anchor.
+- Keep full-speed uncertainty unbounded when timing leaves supported windows
+  or a tolerance is unknown; reject invalid FFT durations instead of defaulting.
+- Require ordered OPS transition observations and include both FFT windows in
+  their conditional timing tolerance; simultaneous peaks cannot anchor impact.
+- Use the ball path's first observed window support for spin and impact inputs;
+  moving the selected speed reference no longer changes those inputs.
+- Preserve shared acoustic contact-delay evidence through the club-arc adapter
+  so full club speed uses the supplied timing or its explicit refusal.
+- Withhold public head-track angles and arc positions when that reference is
+  missing; retain conditional fits and observed pixels for diagnosis.
+- Refuse full club-speed projection from head geometry whose OPS input has no
+  matching contact-time reference; retain the model's actual time and clock.
+- Use each shot's saved target line when reconstructing full ball speed from
+  target-relative launch, so a later aim adjustment cannot change that shot.
+- Detect ground contact on the first flight-integration step, preventing
+  negative flight time and airborne distance on downward ground-level launches.
+- Include simultaneous floor-line endpoint errors in target-line uncertainty.
+- Reuse an unchanged session bundle after linking it into the send folder on
+  Linux. Metadata changes trigger a hash check; modified archives are rebuilt.
+- Keep constant-delay timing diagnostics unresolved and reject non-NPZ frame
+  inputs consistently on Python 3.10's dependency versions.
+
 ### Changed
 - **Geekworm X120x setup uses Raspberry Pi's own overlay and taskbar.** On
   kernel 6.18.65 or later, `scripts/battery/geekworm/setup.sh` writes
@@ -710,9 +737,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it warns to `apt full-upgrade`; only the taskbar needs it. The stock `wfplug-batt` reads the
   battery from 1.12, so OpenFlight's patched taskbar package and its patch are
   removed.
-- **OPS243 shots are handed over sooner.** The sound trigger returns an accepted
-  capture at once and runs the post-dump clock sync and re-arm on a helper thread,
-  about 1.35 s of serial work that no longer delays the shot.
+- Keep SciPy below 1.18 until its changed resting-ball fit passes the existing
+  outline regression. Detector accuracy tolerances are unchanged.
+- **Flight model refitted to TrackMan 4.** The Ferguson (2022) drag and lift
+  form keeps its shape with its constants refitted to TrackMan 4 exports; held-out
+  carry error drops from 1.7 to 0.9 yd. See [ballistics](how-it-works/ballistics.md).
+- **IWR vertical launch places each antenna from the rig file (LCMF-v2).** The
+  earlier TrackMan validation was LCMF-v1's, and replays of sessions recorded
+  without a rig file give different angles.
+- **Setup comes from the setup screen, not flags.** The ball box, aim, ball range
+  and net are kept in `~/.config/openflight/setup.json`; the old setup flags are
+  refused (see [CLI flags](reference/cli.md#unit-setup)).
+- **Camera exposure locks once the resting ball is held, then re-meters after
+  each shot** from that shot's own resting frames, or after 5 idle minutes,
+  instead of every second. See
+  [automatic exposure](camera/README.md#automatic-exposure).
+- **Camera exposure follows the resting ball before every swing** instead of
+  locking at startup. See [automatic exposure](camera/README.md#automatic-exposure).
+- **OPS243-only shots are handed over sooner.** The sound trigger returns an accepted
+  capture at once and runs the post-dump clock sync and re-arm on a helper thread.
+  Camera or IWR fusion captures sync the current shot before handing it over.
 - **Per-shot compute is faster with unchanged results.** Ballistics, OPS243 FFT
   windows and the multitaper fade search are batched or unrolled, and
   `scripts/analysis/bench_compute.py` times the compute path on the current
@@ -751,6 +795,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server-owned and unaffected. See
   [Electron Kiosk Shell](electron-kiosk-shell.md#browser-local-state-breaking-on-first-electron-launch).
 
+### Added
+- **BME280 air-density sensor.** The raw (as-measured) flight flies in the air
+  the ball was hit in: a BME280 on I2C (0x76 or 0x77, found at startup) gives
+  temperature, station pressure and humidity, and the Buck humid-air density.
+  Without a sensor, or when its reading is over 60 s old or out of range, the raw
+  flight uses ISA sea-level air and every shot records why
+  (`air_density_source`: `bme280` or `isa_default`; `air_conditions`). The
+  normalized flight stays at TrackMan's reference. New Conditions tab;
+  `--no-air-sensor`, `--air-sensor-bus`; `scripts/hardware-test/read_bme280.py`.
+  A BMP280 is refused (no humidity sensor). See
+  [BME280 air-density sensor](build/air-sensor.md).
+- **IWR observed frame evidence (dump v8/v9).** The configurable firmware stamps each retained
+  frame with its frame-start sequence number and R4F cycle-counter tick, stamps the dump
+  request, freeze, RF stop, header and last byte, and (IQ8) counts values that would wrap
+  before narrowing. `frame_evidence.py` reports frame timing as continuous, discontinuous or
+  unobserved; older dumps stay unobserved. New firmware commands `perfstats` and `l3bench`,
+  `IWR6843Radar.read_dump_timed`, and `scripts/iwr6843/feasibility_run.py` (one exclusive run
+  directory per invocation; armed, fresh sound edges only).
+- **Enclosure geometry file.** `--rig-geometry` derives camera mount height,
+  camera lateral offset, radar height and radar tilt from a measured enclosure
+  file and records them in `session_start`, so a session is born with measured
+  numbers instead of typed flags. The inclinometer tilt correction applies
+  the departure from the enclosure's expected pitch rather than the raw
+  reading. `config/enclosure_v3_rig_geometry.json` ships measured.
+- **Camera mode study runner.** `scripts/start-tester.sh` serves a local page
+  that walks a tester through five camera arms with a 7-iron, five accepted
+  swings each: three exposures at 320×200 and two further readout modes,
+  exposure from a millimetre smear budget, gain from a static screen, paired
+  camera/radar capture, and one archive. See
+  `docs/camera/tester-pilot.md` and `docs/camera/mode-study-analysis.md`.
+
 ### Fixed
 - **Self-trigger fired on a hand placing the ball.** The impact gate judged
   the approach rate from the track's nearest point to the radar, and a return
@@ -775,6 +850,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GSPro no longer shows unmeasured club fields as zero.** Shots send club speed,
   plus club path only when it was measured, instead of the full club schema with
   zero defaults.
+- **The boot service finds a UART-wired OPS243 and stops restarting forever.**
+  With no port given it probes `/dev/ttyAMA0`; `OPENFLIGHT_OPS_PORT` sets the
+  service's port.
+  Older units need the new unit file; see
+  [Auto-start](setup/auto-start.md#updating-a-unit-installed-before-october-2026).
 - **Simulator output tags estimated launch angles as estimated.** When the
   server fills in a launch angle before the sim fan-out, the resolver tagged
   it, and the carry built on it, as measured. It now reads the angle's source,

@@ -1,3 +1,4 @@
+import { isMeasured } from '../utils/units';
 export type SpinQuality = 'high' | 'medium' | 'low' | 'experimental' | 'withheld';
 
 export interface CameraReplay {
@@ -9,17 +10,51 @@ export interface CameraReplay {
   display_mirror_horizontal: boolean;
 }
 
+/** The carry's label as the server commits it; `measured` appears only in older logs. */
+export type CarryStatus = Exclude<MetricLabel, 'experimental'>;
+
+/** A metric's label; mirrors openflight.shot_metrics.LABELS. */
+export const METRIC_LABELS = [
+  'measured',
+  'calculated',
+  'model_geometry',
+  'estimated',
+  'experimental',
+  'not_measured',
+] as const;
+export type MetricLabel = (typeof METRIC_LABELS)[number];
+
+export interface ShotMetric {
+  value: number | null;
+  unit: string;
+  status: MetricLabel;
+  source: string | null;
+  range: [number, number] | null;
+  reason: string | null;
+  /** The zero of a horizontal metric: `target_line`, `unit_boresight` or `mixed`. */
+  frame: string | null;
+  note: string | null;
+  /** A flight metric's normalized-air value (sea level, 25 C). */
+  normalized: { value: number; range: [number, number] | null; status: string | null } | null;
+}
+
 export interface Shot {
   mode?: 'rolling-buffer' | 'mock' | 'swing-speed';
   shot_number?: number | null;
-  ball_speed_mph: number;
+  ball_speed_mph: number | null;
   club_speed_mph: number | null;
   smash_factor: number | null;
-  estimated_carry_yards: number;
-  carry_range: [number, number];
+  /** `radial_ratio`: OPS radial ball over club speed, not full speeds. Null: unlabelled. */
+  smash_factor_status?: string | null;
+  /** The upstream schema's ball-speed table: null on every install, never shown (decision 1). */
+  estimated_carry_yards: number | null;
+  carry_range: [number, number] | null;
   club: string;
   profile_id?: string;
   profile_name?: string;
+  /** The golfer's hand when the shot was detected; a later change never reaches it. */
+  handed?: 'RH' | 'LH' | null;
+  handed_source?: string | null;
   timestamp: string;
   impact_timestamp?: number | null;
   peak_magnitude: number | null;
@@ -31,6 +66,9 @@ export interface Shot {
   launch_angle_horizontal_confidence?: number | null;
   launch_angle_vertical_source?: string | null;
   launch_angle_horizontal_source?: string | null;
+  launch_angle_horizontal_status?: string | null;
+  /** Why a sensor's horizontal is not on the shot (beyond a shank's reach, say). */
+  launch_angle_horizontal_reason?: string | null;
   angle_source: 'radar' | 'camera' | 'estimated' | null;
   club_angle_deg: number | null;
   club_path_deg: number | null;
@@ -44,6 +82,10 @@ export interface Shot {
   experimental_fused_attack_angle_confidence?: 'high' | 'medium' | 'low' | 'withheld' | null;
   experimental_fused_club_path_confidence?: 'high' | 'medium' | 'low' | 'withheld' | null;
   experimental_camera_trace_deg?: number | null;
+  experimental_face_angle_deg?: number | null;
+  experimental_face_angle_status?: string | null;
+  experimental_face_angle_path_source?: string | null;
+  experimental_face_angle_launch_source?: string | null;
   experimental_aoa_offset_source?: string | null;
   iwr6843_horizontal_deg?: number | null;
   iwr6843_horizontal_confidence?: number | null;
@@ -56,10 +98,11 @@ export interface Shot {
   spin_rpm: number | null;
   spin_confidence: number | null;
   spin_quality: SpinQuality | null;
-  spin_source: 'measured' | 'calculated' | null;
+  spin_source: Exclude<MetricLabel, 'experimental' | 'not_measured'> | 'ops_below_floor' | null;
   spin_method?: string | null;
   spin_multipath_fade_hz?: number | null;
   carry_spin_adjusted: number | null;
+  carry_status?: CarryStatus | null;
   swing_speed_duration_ms?: number;
   swing_speed_reading_count?: number;
   swing_speed_trigger_mph?: number;
@@ -69,6 +112,10 @@ export interface Shot {
   // The IWR6843 firmware's own result packet for this shot, when the
   // self-trigger fired and the onboard shot machine reached RESULT.
   iwr6843_onboard?: IWROnboardResult | null;
+  /** Every golf metric with its label, by metric id (openflight.shot_metrics). */
+  metrics?: Record<string, ShotMetric> | null;
+  /** Values are in `metrics.impact_*`. */
+  impact_location?: ImpactLocationReading | null;
 }
 
 export type IWROnboardVerdict = 'invalid' | 'partial' | 'valid';
@@ -130,15 +177,22 @@ export interface IWRSetupStatus {
   timestamp: number;
 }
 
+export interface ImpactLocationReading {
+  status?: 'ok' | 'rejected' | 'dropped' | string;
+  handedness?: 'right' | 'left' | string;
+  club_category?: string | null;
+}
+
 export interface SessionStats {
   shot_count: number;
-  avg_ball_speed: number;
-  max_ball_speed: number;
-  min_ball_speed: number;
-  std_dev?: number;
+  /** Null when no shot has a measured value. */
+  avg_ball_speed: number | null;
+  max_ball_speed: number | null;
+  min_ball_speed: number | null;
+  std_dev?: number | null;
   avg_club_speed: number | null;
   avg_smash_factor: number | null;
-  avg_carry_est: number;
+  avg_carry_est: number | null;
   // Rolling buffer mode spin stats
   avg_spin_rpm?: number | null;
   spin_detection_rate?: number;
@@ -171,7 +225,8 @@ export interface TriggerDiagnostic {
   ball_speed_mph?: number | null;
   club_speed_mph?: number | null;
   spin_rpm?: number | null;
-  carry_yards?: number | null;
+  /** Diagnostic only: the ball-speed table at detection, never the shot's carry. */
+  table_carry_estimate_yards?: number | null;
   iwr6843?: IWR6843Diagnostic;
 }
 
@@ -217,13 +272,25 @@ export function isSwingSpeedShot(shot: Shot | null): boolean {
   return shot?.mode === 'swing-speed' || shot?.club === 'Swing Speed';
 }
 
-export function getSwingSpeedMph(shot: Shot): number {
+export function getSwingSpeedMph(shot: Shot): number | null {
   return shot.club_speed_mph ?? shot.ball_speed_mph;
+}
+
+function measuredValues(values: Array<number | null | undefined>): number[] {
+  return values.filter(isMeasured);
 }
 
 export function filterShotsByProfile(shots: Shot[], profileId: string): Shot[] {
   if (!profileId) return [];
   return shots.filter((shot) => shot.profile_id === profileId);
+}
+
+/** The latest of these shots hit with ``club``, or null when none was. */
+export function latestShotWithClub(shots: readonly Shot[], club: string): Shot | null {
+  for (let index = shots.length - 1; index >= 0; index -= 1) {
+    if (shots[index].club === club) return shots[index];
+  }
+  return null;
 }
 
 export function excludeShotsByProfile(shots: Shot[], profileId: string): Shot[] {
@@ -266,7 +333,7 @@ export function filterSwingSpeedShots(shots: Shot[], filter: SwingSpeedStatsFilt
 }
 
 export function computeSwingSpeedStats(shots: Shot[], filter: SwingSpeedStatsFilter = {}): SwingSpeedStats {
-  const swingSpeeds = filterSwingSpeedShots(shots, filter).map(getSwingSpeedMph);
+  const swingSpeeds = measuredValues(filterSwingSpeedShots(shots, filter).map(getSwingSpeedMph));
 
   if (swingSpeeds.length === 0) {
     return {
@@ -288,42 +355,50 @@ export function computeSwingSpeedStats(shots: Shot[], filter: SwingSpeedStatsFil
 }
 
 /**
+ * The carry the kiosk shows, or null; mirrors the server's `Shot.reported_carry_yards`.
+ * The flight model's carry only: the ball-speed table never stands in (owner decision 1).
+ */
+export function reportedCarryYards(shot: Shot): number | null {
+  if (shot.carry_status === 'not_measured') return null;
+  return isMeasured(shot.carry_spin_adjusted) ? shot.carry_spin_adjusted : null;
+}
+
+/** The reported carry's label, or null; an older log's `measured` carry reads `calculated`. */
+export function carryLabel(shot: Shot): MetricLabel | null {
+  if (reportedCarryYards(shot) === null) return null;
+  const server = shot.metrics?.carry?.status;
+  if (server && server !== 'not_measured') return server;
+  if (shot.carry_status === 'calculated' || shot.carry_status === 'measured') return 'calculated';
+  if (shot.carry_status === 'model_geometry') return 'model_geometry';
+  return 'estimated';
+}
+
+/**
  * Compute session stats from an array of shots.
+ * A stat with nothing measured is null, never 0.
  */
 export function computeStats(shots: Shot[]): SessionStats {
-  if (shots.length === 0) {
-    return {
-      shot_count: 0,
-      avg_ball_speed: 0,
-      max_ball_speed: 0,
-      min_ball_speed: 0,
-      avg_club_speed: null,
-      avg_smash_factor: null,
-      avg_carry_est: 0,
-    };
-  }
-
-  const ballSpeeds = shots.map((s) => s.ball_speed_mph);
-  const clubSpeeds = shots.map((s) => s.club_speed_mph).filter((v): v is number => v !== null);
-  const smashFactors = shots.map((s) => s.smash_factor).filter((v): v is number => v !== null);
-  const carries = shots.map((s) => s.estimated_carry_yards);
+  const ballSpeeds = measuredValues(shots.map((s) => s.ball_speed_mph));
+  const clubSpeeds = measuredValues(shots.map((s) => s.club_speed_mph));
+  const smashFactors = measuredValues(shots.map((s) => s.smash_factor));
+  const carries = measuredValues(shots.map(reportedCarryYards));
 
   const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
-  const stdDev = (arr: number[]) => {
-    if (arr.length < 2) return 0;
+  const stdDev = (arr: number[]): number | null => {
+    if (arr.length < 2) return null;
     const m = mean(arr);
     return Math.sqrt(arr.reduce((sum, x) => sum + (x - m) ** 2, 0) / (arr.length - 1));
   };
 
   return {
     shot_count: shots.length,
-    avg_ball_speed: mean(ballSpeeds),
-    max_ball_speed: Math.max(...ballSpeeds),
-    min_ball_speed: Math.min(...ballSpeeds),
+    avg_ball_speed: ballSpeeds.length > 0 ? mean(ballSpeeds) : null,
+    max_ball_speed: ballSpeeds.length > 0 ? Math.max(...ballSpeeds) : null,
+    min_ball_speed: ballSpeeds.length > 0 ? Math.min(...ballSpeeds) : null,
     std_dev: stdDev(ballSpeeds),
     avg_club_speed: clubSpeeds.length > 0 ? mean(clubSpeeds) : null,
     avg_smash_factor: smashFactors.length > 0 ? mean(smashFactors) : null,
-    avg_carry_est: mean(carries),
+    avg_carry_est: carries.length > 0 ? mean(carries) : null,
   };
 }
 

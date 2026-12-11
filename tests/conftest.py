@@ -15,6 +15,41 @@ import pytest
 # Add tests directory to sys.path for importing test utilities like spin_synth
 sys.path.insert(0, str(Path(__file__).parent))
 
+from openflight import kiosk_extensions  # noqa: E402  pylint: disable=wrong-import-position
+
+# Load the declared kiosk extensions once, as openflight-server does at start-up.
+kiosk_extensions.load_installed()
+
+
+@pytest.fixture(autouse=True)
+def _no_ready_light_thread(monkeypatch):
+    """Keep main() from starting the ready light's polling thread, which would
+    outlive the test and emit ``ready_light`` into later tests."""
+    from openflight import server  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(server, "start_ready_light", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_impact_worker(monkeypatch):
+    """Keep main() from turning on the live impact reading, whose worker is a process."""
+    live = sys.modules.get("openflight.camera.impact_live")
+    if live is not None:
+        monkeypatch.setattr(live.extension, "enabled", False)
+        monkeypatch.setattr(live.extension, "configure", lambda args, parser: None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_setup_record(tmp_path_factory, monkeypatch):
+    """Keep main() off ~/.config/openflight/setup.json, and each test's setup service its own."""
+    from openflight import server  # pylint: disable=import-outside-toplevel
+
+    path = tmp_path_factory.mktemp("setup") / "setup.json"
+    monkeypatch.setattr(server, "_default_setup_path", lambda: path)
+    monkeypatch.setattr(server, "setup_service", None)
+    monkeypatch.setattr(server, "_setup_logged_revision", None)
+    monkeypatch.setattr(server, "camera_lens", None)
+
 
 class MockSimServer:
     """Tiny TCP server that records bytes and can send scripted replies."""

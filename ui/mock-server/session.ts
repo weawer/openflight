@@ -3,21 +3,11 @@
  */
 
 import type { SessionStats, Shot, TriggerStatus } from '../src/types/shot.js';
+import { computeStats } from '../src/types/shot.js';
 import type { RadarConfig } from '../src/types/socket.js';
 import type { Profile } from '../src/types/profile.js';
 import { generateShot } from './shotGenerator.js';
-
-function mean(values: number[]): number {
-  if (values.length === 0) return 0;
-  return values.reduce((a, b) => a + b, 0) / values.length;
-}
-
-function stdDev(values: number[]): number {
-  if (values.length < 2) return 0;
-  const avg = mean(values);
-  const variance = mean(values.map((v) => (v - avg) ** 2));
-  return Math.sqrt(variance);
-}
+import { isMeasured } from '../src/utils/units.js';
 
 export function computeSessionStats(shots: Shot[]): SessionStats {
   if (shots.length === 0) {
@@ -32,32 +22,21 @@ export function computeSessionStats(shots: Shot[]): SessionStats {
     };
   }
 
-  const ballSpeeds = shots.map((s) => s.ball_speed_mph);
-  const clubSpeeds = shots.map((s) => s.club_speed_mph).filter((v): v is number => v != null);
-  const smashFactors = shots.map((s) => s.smash_factor).filter((v): v is number => v != null);
-  const spinRpms = shots.map((s) => s.spin_rpm).filter((v): v is number => v != null);
-
+  const spinRpms = shots.map((s) => s.spin_rpm).filter(isMeasured);
   return {
-    shot_count: shots.length,
-    avg_ball_speed: mean(ballSpeeds),
-    max_ball_speed: Math.max(...ballSpeeds),
-    min_ball_speed: Math.min(...ballSpeeds),
-    std_dev: stdDev(ballSpeeds),
-    avg_club_speed: clubSpeeds.length ? mean(clubSpeeds) : null,
-    avg_smash_factor: smashFactors.length ? mean(smashFactors) : null,
-    avg_carry_est: mean(shots.map((s) => s.estimated_carry_yards)),
-    avg_spin_rpm: spinRpms.length ? mean(spinRpms) : null,
-    spin_detection_rate: shots.length ? spinRpms.length / shots.length : 0,
+    ...computeStats(shots),
+    avg_spin_rpm: spinRpms.length ? spinRpms.reduce((a, b) => a + b, 0) / spinRpms.length : null,
+    spin_detection_rate: spinRpms.length / shots.length,
     mode: 'rolling-buffer',
   };
 }
 
+export type MockHanded = 'RH' | 'LH';
+
 export class MockSession {
   shots: Shot[] = [];
   club = 'driver';
-  profiles: Profile[] = [
-    { id: 'mock-profile-1', name: 'Profile 1', created_at: '2026-01-01T00:00:00Z', settings: {} },
-  ];
+  profiles: Profile[] = [{ id: 'mock-profile-1', name: 'Profile 1', created_at: '2026-01-01T00:00:00Z', settings: {} }];
   activeProfileId = 'mock-profile-1';
   private nextProfileNumber = 2;
   trainingImplement = 'driver';
@@ -85,7 +64,9 @@ export class MockSession {
   }
 
   addProfile(rawName: unknown): void {
-    const name = String(rawName ?? '').trim().slice(0, 40);
+    const name = String(rawName ?? '')
+      .trim()
+      .slice(0, 40);
     if (!name || this.profiles.length >= 12) return;
     const profile: Profile = {
       id: `mock-profile-${this.nextProfileNumber++}`,
@@ -98,7 +79,9 @@ export class MockSession {
   }
 
   renameProfile(profileId: unknown, rawName: unknown): void {
-    const name = String(rawName ?? '').trim().slice(0, 40);
+    const name = String(rawName ?? '')
+      .trim()
+      .slice(0, 40);
     const profile = this.profiles.find((entry) => entry.id === profileId);
     if (!name || !profile) return;
     profile.name = name;
@@ -150,6 +133,19 @@ export class MockSession {
     };
   }
 
+  /** The hand for the next shot: the active profile's, else right-handed (no simulator here). */
+  handedness(): { handed: MockHanded; source: 'profile' | 'default' } {
+    const handed = this.activeProfile.settings.handed;
+    return handed === 'RH' || handed === 'LH' ? { handed, source: 'profile' } : { handed: 'RH', source: 'default' };
+  }
+
+  /** Keep the hand with the active profile, as the kiosk's set_handedness does. */
+  setHandedness(handed: unknown): boolean {
+    if (handed !== 'RH' && handed !== 'LH') return false;
+    this.activeProfile.settings = { ...this.activeProfile.settings, handed };
+    return true;
+  }
+
   setClub(club: string): string {
     this.club = club || 'driver';
     return this.club;
@@ -161,11 +157,16 @@ export class MockSession {
   }
 
   simulateShot(): { shot: Shot; stats: SessionStats } {
-    const shot = generateShot({
-      club: this.club,
-      profileId: this.activeProfile.id,
-      profileName: this.activeProfile.name,
-    });
+    const { handed, source } = this.handedness();
+    const shot = {
+      ...generateShot({
+        club: this.club,
+        profileId: this.activeProfile.id,
+        profileName: this.activeProfile.name,
+      }),
+      handed,
+      handed_source: source,
+    };
     this.shots.push(shot);
     this.triggersTotal += 1;
     this.triggersAccepted += 1;

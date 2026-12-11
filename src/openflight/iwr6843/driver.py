@@ -10,17 +10,22 @@ Gotchas baked in (each cost a debugging session):
 - One serial handle only — two handles on one tty steal each other's bytes.
 - The CP2105 can stall a stream for seconds (cp210x -110 control timeouts)
   and resume; the reader waits out gaps up to ``stall_tolerance_s``.
+- Linux pulses DTR/RTS on open, so auto-detection never opens the CP2105
+  Standard interface (the CLI is only on Enhanced, if00).
 """
 
 from __future__ import annotations
 
 import glob
 import logging
+import os
 import time
-from typing import Callable
+from dataclasses import asdict, dataclass
+from typing import Any, Callable
 
 import serial
 
+from openflight.iwr6843.device_lock import IWR6843DeviceBusyError, IWR6843DeviceLock
 from openflight.iwr6843.dump import HEADER, MAGIC, parse_header, payload_nbytes
 from openflight.iwr6843.firmware_version import (
     FirmwareVersion,
@@ -60,6 +65,13 @@ _REPLY_VERDICTS = (b"Done", b"Error", b"not recognized")
 _REPLY_QUIET_S = 0.1
 _NOTICE_TAIL_BYTES = len(TRIGGER_NOTICE) - 1
 _PORT_GLOBS = ("/dev/ttyUSB*", "/dev/tty.SLAB_USBtoUART*")
+_SYSFS_TTY = "/sys/class/tty"
+_CP2105_USB_ID = ("10c4", "ea70")
+_CP2105_INTERFACE_NAMES = {0: "CP2105 Enhanced if00", 1: "CP2105 Standard if01"}
+_CP2105_STANDARD_INTERFACE = 1
+_PROBE_WINDOW_S = 1.5
+_BY_ID_GLOB = "/dev/serial/by-id/*"
+_RESET_ACTION = "press RESET on the IWR6843 board once with its switches in functional mode"
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +84,128 @@ def _reply_verdict_at(resp: bytes) -> int:
     """Index just past the first Done/Error/not-recognized word, or -1."""
     found = [(resp.index(word) + len(word)) for word in _REPLY_VERDICTS if word in resp]
     return min(found) if found else -1
+
+
+class IWR6843DumpRecoveryError(RuntimeError):
+    """Dump bytes were received, but capture or CLI recovery did not complete."""
+
+    def __init__(self, message: str, raw: bytes, timing: "DumpTransferTiming | None" = None):
+        super().__init__(message)
+        self.raw = raw
+        self.timing = timing
+
+
+@dataclass(frozen=True)
+class DumpTransferTiming:
+    """Host ``time.monotonic_ns()`` marks of one ``l3dump`` transfer.
+
+    Each mark is taken when its read returned (an upper bound on arrival); a mark
+    the transfer never reached is None.
+    """
+
+    request_written_ns: int
+    first_byte_ns: int | None = None  # the read that first held the "ILD1" magic
+    header_complete_ns: int | None = None  # the read after which the dump's size was known
+    last_byte_ns: int | None = None  # the read that completed the declared size
+    cli_ready_ns: int | None = None  # the handler's trailing "Done" arrived
+    clock: str = "host_monotonic_ns"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _read_sysfs(directory: str, name: str) -> str:
+    with open(os.path.join(directory, name), encoding="ascii") as handle:
+        return handle.read().strip()
+
+
+def _usb_serial_identity(port: str) -> tuple[str, str, int] | None:
+    """(vendor, product, interface number) of a Linux USB tty, else None."""
+    name = os.path.basename(os.path.realpath(port))
+    interface_dir = os.path.realpath(os.path.join(_SYSFS_TTY, name, "device", os.pardir))
+    try:
+        interface = int(_read_sysfs(interface_dir, "bInterfaceNumber"), 16)
+        usb_dir = os.path.dirname(interface_dir)
+        vendor = _read_sysfs(usb_dir, "idVendor").lower()
+        product = _read_sysfs(usb_dir, "idProduct").lower()
+    except (OSError, ValueError):
+        return None
+    return vendor, product, interface
+
+
+def _cp2105_interface(identity: tuple[str, str, int] | None) -> int | None:
+    if identity is None or identity[:2] != _CP2105_USB_ID:
+        return None
+    return identity[2]
+
+
+def _describe_probe_reply(response: bytes) -> str:
+    if not response:
+        return f"no reply to help within {_PROBE_WINDOW_S:g} s"
+    return f"{len(response)} bytes without the CLI help (starts {response[:24]!r})"
+
+
+def _resolved_device(port: str) -> str:
+    return os.path.realpath(port) if os.path.islink(port) else port
+
+
+def port_identity(port: str) -> dict[str, Any]:
+    """Requested path, resolved device, by-id aliases and USB interface of a port."""
+    resolved = _resolved_device(port)
+    usb = _usb_serial_identity(port)
+    return {
+        "requested": port,
+        "resolved": resolved,
+        "by_id": sorted(
+            link for link in glob.glob(_BY_ID_GLOB) if _resolved_device(link) == resolved
+        ),
+        "usb_vendor_product": f"{usb[0]}:{usb[1]}" if usb else None,
+        "usb_interface": usb[2] if usb else None,
+        "cp2105_interface": _CP2105_INTERFACE_NAMES.get(_cp2105_interface(usb)),
+    }
+
+
+def _record(events: list[dict] | None, event: str, port: str, **fields: Any) -> None:
+    if events is not None:
+        events.append({"event": event, "port": port, "at_unix_s": time.time(), **fields})
+
+
+def _probe_help(ser: serial.Serial, port: str, events: list[dict] | None) -> bytes:
+    """Send `help` once and collect the reply until the CLI help or the probe window ends."""
+    started = time.time()
+    resp = b""
+    try:
+        ser.reset_input_buffer()
+        ser.write(b"help\n")
+        while time.time() < started + _PROBE_WINDOW_S and b"sensorStart" not in resp:
+            resp += ser.read(512)
+    except (OSError, serial.SerialException) as error:
+        _record(events, "help_probe", port, outcome="io_error", error=str(error))
+        raise
+    if b"sensorStart" in resp:
+        outcome = "cli_help"
+    else:
+        outcome = "unexpected_bytes" if resp else "no_reply"
+    _record(
+        events,
+        "help_probe",
+        port,
+        outcome=outcome,
+        window_s=_PROBE_WINDOW_S,
+        elapsed_s=time.time() - started,
+        reply_nbytes=len(resp),
+        reply_head=resp[:24].decode("ascii", errors="backslashreplace"),
+    )
+    return resp
+
+
+def _close_port(ser: serial.Serial, port: str, events: list[dict] | None) -> None:
+    try:
+        ser.close()
+    except BaseException as error:
+        _record(events, "close_failed", port, error=str(error))
+        raise
+    _record(events, "closed", port)
 
 
 def open_port(port: str, baud: int = BAUD, timeout: float = 0.3) -> serial.Serial:
@@ -91,39 +225,100 @@ class IWR6843Radar:
     # the listener: the firmware stays frozen until someone releases it.
     _trigger_pending = b""
 
-    def __init__(self, port: str | None = None, baud: int = BAUD):
+    def __init__(
+        self, port: str | None = None, baud: int = BAUD, *, events: list[dict] | None = None
+    ):
+        """Own the CLI port; ``events`` collects each ownership step, even on failure."""
+        self._events = events
         if port is None:
-            port = self.detect_port(baud)
+            port, probes = self.probe_ports(baud, events=events)
             if port is None:
-                raise RuntimeError("no IWR6843 CLI found — board on, flashed, single-port fw?")
+                detail = "; ".join(probes) or "no serial candidates"
+                raise RuntimeError(
+                    f"no IWR6843 CLI found — board on, flashed, single-port fw? Probes: {detail}. "
+                    f"Next: {_RESET_ACTION}, then retry on its CP2105 Enhanced if00 port"
+                )
+        else:
+            _record(events, "port_identity", port, identity=port_identity(port))
         self.port = port
-        self.ser = open_port(port, baud)
+        self._device_lock = IWR6843DeviceLock(port)
+        try:
+            self._device_lock.acquire()
+        except IWR6843DeviceBusyError as error:
+            _record(events, "lock_busy", port, owner=error.owner)
+            raise
+        _record(events, "lock_acquired", port)
+        try:
+            self.ser = open_port(port, baud)
+        except BaseException as error:
+            _record(events, "open_failed", port, error=str(error))
+            self._device_lock.release()
+            _record(events, "lock_released", port)
+            raise
+        _record(events, "opened", port)
         self._trigger_pending = b""
         self._last_cli_error = ""
 
     @staticmethod
     def detect_port(baud: int = BAUD) -> str | None:
         """First serial port whose CLI answers `help` with our commands."""
+        return IWR6843Radar.probe_ports(baud)[0]
+
+    @staticmethod
+    def probe_ports(
+        baud: int = BAUD, *, events: list[dict] | None = None
+    ) -> tuple[str | None, list[str]]:
+        """Probe candidates, CP2105 Enhanced first; also return what each one did."""
         candidates: list[str] = []
         for pattern in _PORT_GLOBS:
             candidates.extend(sorted(glob.glob(pattern)))
-        for cand in candidates:
-            try:
-                ser = open_port(cand, baud)
-            except (OSError, serial.SerialException):
+        identities = {cand: _usb_serial_identity(cand) for cand in dict.fromkeys(candidates)}
+        ordered = sorted(identities, key=lambda cand: _cp2105_interface(identities[cand]) != 0)
+        probes: list[str] = []
+        busy_ports: list[str] = []
+        for cand in ordered:
+            interface = _cp2105_interface(identities[cand])
+            label = (
+                f"{cand} ({_CP2105_INTERFACE_NAMES[interface]})" if interface in (0, 1) else cand
+            )
+            _record(events, "port_identity", cand, identity=port_identity(cand))
+            if interface == _CP2105_STANDARD_INTERFACE:
+                _record(events, "not_probed", cand, reason="cp2105_standard_interface")
+                probes.append(f"{label}: not probed; the CLI is on the Enhanced interface")
                 continue
+            device_lock = IWR6843DeviceLock(cand)
             try:
-                ser.reset_input_buffer()
-                ser.write(b"help\n")
-                resp = b""
-                deadline = time.time() + 1.5
-                while time.time() < deadline and b"sensorStart" not in resp:
-                    resp += ser.read(512)
+                device_lock.acquire()
+            except IWR6843DeviceBusyError as error:
+                _record(events, "lock_busy", cand, owner=error.owner)
+                busy_ports.append(cand)
+                probes.append(f"{label}: busy")
+                continue
+            _record(events, "lock_acquired", cand)
+            try:
+                try:
+                    ser = open_port(cand, baud)
+                except (OSError, serial.SerialException) as error:
+                    _record(events, "open_failed", cand, error=str(error))
+                    probes.append(f"{label}: could not open ({error})")
+                    continue
+                _record(events, "opened", cand)
+                try:
+                    resp = _probe_help(ser, cand, events)
+                except (OSError, serial.SerialException) as error:
+                    probes.append(f"{label}: I/O error during help ({error})")
+                    continue
+                finally:
+                    _close_port(ser, cand, events)
+                if b"sensorStart" in resp:
+                    return cand, probes
+                probes.append(f"{label}: {_describe_probe_reply(resp)}")
             finally:
-                ser.close()
-            if b"sensorStart" in resp:
-                return cand
-        return None
+                device_lock.release()
+                _record(events, "lock_released", cand)
+        if busy_ports:
+            raise IWR6843DeviceBusyError(", ".join(busy_ports))
+        return None, probes
 
     def wait_trigger_notice(self, pending: bytes = b"") -> tuple[bool, bytes]:
         """Wait up to the port timeout for CLI bytes; report a ``Triggered`` line.
@@ -248,27 +443,50 @@ class IWR6843Radar:
         if "Error" in response:
             raise RuntimeError(f"config rejected: {command!r}: {response.strip()}")
         if "Done" not in response:
+            reply = (
+                f"reply without Done: {response[-80:]!r}"
+                if response
+                else "no reply within the command window"
+            )
             raise RuntimeError(
                 f"IWR6843 did not acknowledge {command!r}; "
-                "the firmware may be wedged (press RESET and retry)"
+                f"the firmware may be wedged (press RESET and retry); {reply}"
             )
 
-    def send_config(self, cfg_path: str, lines: list[str] | None = None) -> None:
+    def send_config(
+        self,
+        cfg_path: str,
+        lines: list[str] | None = None,
+        *,
+        responses: list[tuple[str, str]] | None = None,
+    ) -> None:
         """Stop and flush old state, then stream the cfg; raise on Error.
 
         ``lines`` replaces the file's contents (the monitor's tee-relative
         windows); ``cfg_path`` is then only named in errors. The firmware's
         geometry guard rejects a cfg whose loops/samples don't match the
         flashed build — that surfaces here as RuntimeError.
+        ``responses``, when given, receives every (command, reply) pair in order.
         """
+
+        def send(command: str, window: float) -> str:
+            reply = self.cmd(command, window)
+            if responses is not None:
+                responses.append((command, reply))
+            self._require_done(command, reply)
+            return reply
+
         self.drain_stale_output()
         # A crashed watch session can leave debug lines streaming, or the CLI
         # blocked in l3sparse's cell-request read. This line silences debug
         # and, if that read is still open, completes it so sensorStop is a
-        # real command.
-        self.cmd("debugCfg 0", 8.0)
-        self._require_done("sensorStop", self.cmd("sensorStop", 3.0))
-        self._require_done("flushCfg", self.cmd("flushCfg", 1.5))
+        # real command. Its reply is not required: older images answer it
+        # with nothing useful.
+        reply = self.cmd("debugCfg 0", 8.0)
+        if responses is not None:
+            responses.append(("debugCfg 0", reply))
+        send("sensorStop", 3.0)
+        send("flushCfg", 1.5)
         self._trigger_pending = b""
         if lines is None:
             with open(cfg_path, encoding="utf-8") as cfg:
@@ -282,9 +500,7 @@ class IWR6843Radar:
             if line in {"sensorStop", "flushCfg", "debugCfg 0"}:
                 continue
             # sensorStart blocks on RF calibration; 6s loses a cold BSS.
-            window = 12.0 if line.startswith("sensorStart") else 1.5
-            resp = self.cmd(line, window)
-            self._require_done(line, resp)
+            send(line, 12.0 if line.startswith("sensorStart") else 1.5)
         deadline = time.monotonic() + 6.0
         health = ""
         while time.monotonic() < deadline:
@@ -302,8 +518,15 @@ class IWR6843Radar:
         Syncs on the ILD1 magic past the CLI echo and sizes the read from the
         dump's own header, so any firmware geometry works.
         """
+        return self.read_dump_timed(timeout_s, stall_tolerance_s)[0]
+
+    def read_dump_timed(
+        self, timeout_s: float = 40.0, stall_tolerance_s: float = 4.0
+    ) -> tuple[bytes, DumpTransferTiming]:
+        """`read_dump`, plus the host monotonic marks of the transfer."""
         self._discard_before_readback()
         self.ser.write(b"l3dump\n")
+        marks: dict[str, int] = {"request_written_ns": time.monotonic_ns()}
         buf = bytearray()
         expected: int | None = None
         start = time.time()
@@ -318,33 +541,65 @@ class IWR6843Radar:
                 break
             if expected is None:
                 idx = buf.find(MAGIC)
+                if idx < 0 and b"Error" in buf:
+                    break
+                if idx >= 0:
+                    marks.setdefault("first_byte_ns", time.monotonic_ns())
                 if idx >= 0 and len(buf) - idx >= HEADER.size:
                     del buf[:idx]
                     try:
                         metadata = parse_header(buf)
                         expected = metadata["header_nbytes"] + payload_nbytes(metadata, buf)
+                        marks["header_complete_ns"] = time.monotonic_ns()
                     except ValueError:
                         expected = None
-            elif len(buf) >= expected:
+            if expected is not None and len(buf) >= expected:
+                marks["last_byte_ns"] = time.monotonic_ns()
                 break
         if expected is None:
-            return bytes(buf)
+            if MAGIC not in buf and b"Error" in buf:
+                raise RuntimeError(
+                    f"IWR6843 rejected l3dump: {bytes(buf).decode(errors='replace').strip()[:200]}"
+                )
+            raise IWR6843DumpRecoveryError(
+                "IWR6843 did not return a complete dump header before the capture timeout",
+                bytes(buf),
+                DumpTransferTiming(**marks),
+            )
 
         payload = bytes(buf[:expected])
-        if len(payload) == expected:
-            # The binary payload can finish just before the CLI handler returns.
-            # Wait for its trailing Done before another command can be consumed
-            # by the firmware while it is still completing dump/restart work.
-            elapsed = time.time() - start
-            trailer = self._wait_for_dump_cli_ready(
-                buf[expected:], timeout_s=min(1.0, max(0.0, timeout_s - elapsed))
+        if len(payload) < expected:
+            raise IWR6843DumpRecoveryError(
+                f"IWR6843 dump ended early ({len(payload)} of {expected} bytes)",
+                payload,
+                DumpTransferTiming(**marks),
             )
-            if b"Error" in trailer:
-                raise RuntimeError(
-                    f"IWR6843 dump completed but firmware restart failed: "
-                    f"{trailer.decode(errors='replace').strip()}"
-                )
-        return payload
+        # The binary payload can finish just before the CLI handler returns.
+        # Wait for its trailing Done and prompt before another command can be consumed
+        # by the firmware while it is still completing dump/restart work.
+        elapsed = time.time() - start
+        trailer = self._wait_for_dump_cli_ready(
+            buf[expected:], timeout_s=max(0.0, timeout_s - elapsed)
+        )
+        cli_ready = trailer.splitlines()[-2:] == [b"Done", b"l3dump:/>"]
+        if cli_ready and b"Error" not in trailer:
+            marks["cli_ready_ns"] = time.monotonic_ns()
+        timing = DumpTransferTiming(**marks)
+        if b"Error" in trailer:
+            raise IWR6843DumpRecoveryError(
+                f"IWR6843 dump completed but firmware restart failed: "
+                f"{trailer.decode(errors='replace').strip()}",
+                payload,
+                timing,
+            )
+        if not cli_ready:
+            raise IWR6843DumpRecoveryError(
+                "IWR6843 dump completed but firmware did not return to its CLI before "
+                "the capture timeout; press RESET before retrying",
+                payload,
+                timing,
+            )
+        return payload, timing
 
     def read_sparse(self, planner: SlicePlanner, timeout_s: float = 8.0) -> SparseCapture | None:
         """Freeze, read residual power, then the complex cells ``planner`` names.
@@ -526,7 +781,7 @@ class IWR6843Radar:
         """Consume the dump handler's trailing response before reusing the CLI."""
         response = bytearray(initial)
         deadline = time.monotonic() + timeout_s
-        while b"Done" not in response and b"Error" not in response:
+        while response.splitlines()[-2:] != [b"Done", b"l3dump:/>"] and b"Error" not in response:
             if time.monotonic() >= deadline:
                 break
             waiting = self.ser.in_waiting
@@ -768,15 +1023,22 @@ class IWR6843Radar:
 
     def stop_sensor(self) -> None:
         """Stop capture and verify the firmware returned to its idle CLI state."""
-        self._require_done("sensorStop", self.cmd("sensorStop", 3.0))
-        health = self.stats()
+        self._require_done("sensorStop", self.cmd("sensorStop", 6.0))
+        health = self.cmd("stats", 6.0)
         self._require_done("stats", health)
         if "active=0" not in health:
             raise RuntimeError(f"IWR6843 remained active after sensorStop: {health.strip()}")
 
     def close(self) -> None:
         """Release the serial port."""
-        self.ser.close()
+        events = getattr(self, "_events", None)
+        try:
+            _close_port(self.ser, self.port, events)
+        finally:
+            device_lock = getattr(self, "_device_lock", None)
+            if device_lock is not None:
+                device_lock.release()
+                _record(events, "lock_released", self.port)
 
     def __enter__(self) -> "IWR6843Radar":
         return self

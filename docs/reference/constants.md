@@ -82,7 +82,7 @@ which measured spin is trusted for physics.
 
 ## Ballistics
 
-`src/openflight/ballistics.py` — see
+`src/openflight/flight_sim.py` (the flight model) — see
 [ballistics & carry](../how-it-works/ballistics.md) for the model and its
 references.
 
@@ -91,14 +91,30 @@ references.
 | `BALL_MASS_KG` | 0.04593 |
 | `BALL_RADIUS_M` | 0.02135 |
 | `AIR_DENSITY_STD` | 1.225 |
-| `CD_POLY` | (0.1304, 0.9287, -0.8259) |
-| `CL_POLY` | (0.0504, 1.2031, -1.1490) |
+| `ACTIVE_AERO_MODEL` | `FLIGHT_FIT_V1` (flight-fit-v1) |
+| `CD_POLY` (active) | (0.1459, 0.8331, -0.5549) |
+| `CL_POLY` (active) | (0.0646, 1.1261, -0.8869) |
 | `SP_FIT_MAX` | 0.75 |
-| `SPIN_DECAY_RATE` | 0.04 |
+| `CM_PER_SP` (active) | 0.010 |
 | `GRAVITY` | 9.81 |
 | `DT_SECONDS` | 0.002 |
 | `MAX_FLIGHT_SECONDS` | 15.0 |
 | `SAMPLE_INTERVAL_S` | 0.05 |
+| `ACTIVE_ROLL_MODEL` | `bounce_roll.TURF_ROLL_V2` (turf-roll-v2) |
+
+`src/openflight/flight.py` (flight outputs, raw and normalized):
+
+| Constant | Value |
+| --- | --- |
+| `AIR_DENSITY_NORMALIZED` | 1.1769 kg/m³ (computed: 101,325 Pa, 25 °C, RH 50 %, Buck 1981) |
+| `NORMALIZED_REFERENCE_RH_PCT` | 50 % (TrackMan publishes none) |
+| `AIR_DENSITY_PLAUSIBLE_KG_M3` | (0.6, 1.6) |
+| `DEFAULT_INPUT_UNCERTAINTY` | ball speed 1 mph, launch 0.5° each, spin 10 %, spin axis 3° |
+| `RANGE_DT_SECONDS` | 0.02 |
+
+`CLUB_TYPICAL_SPIN_RPM` (`src/openflight/clubs/physics.py`) is the one
+club-typical spin table. No shot uses it (owner decision 1, 25 Oct 2026: nothing is
+filled in); only research scripts read it.
 
 ## Thresholds
 

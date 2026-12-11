@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, List, Optional
 
+from ..timing import OpsCaptureTimer
 from .processor import RollingBufferProcessor
 from .types import IQCapture
 
@@ -63,6 +64,7 @@ class TriggerStrategy(ABC):
         peak_outbound_magnitude: float = 0.0,
         peak_inbound_magnitude: float = 0.0,
         trigger_latency_ms: Optional[float] = None,
+        ops_timing: Optional[dict] = None,
     ):
         """Append a diagnostic entry for the current trigger event."""
         entry = {
@@ -82,6 +84,8 @@ class TriggerStrategy(ABC):
         }
         if trigger_latency_ms is not None:
             entry["trigger_latency_ms"] = trigger_latency_ms
+        if ops_timing is not None:
+            entry["ops_timing"] = ops_timing
         self._diagnostics.append(entry)
 
     def _summarize_capture_activity(
@@ -123,6 +127,7 @@ class TriggerStrategy(ABC):
         reason: str,
         response_bytes: int,
         trigger_latency_ms: Optional[float] = None,
+        ops_timing: Optional[dict] = None,
     ):
         """Append a diagnostic entry using capture-activity summary fields."""
         self._append_diagnostic(
@@ -139,6 +144,7 @@ class TriggerStrategy(ABC):
             peak_outbound_magnitude=summary["peak_outbound_magnitude"],
             peak_inbound_magnitude=summary["peak_inbound_magnitude"],
             trigger_latency_ms=trigger_latency_ms,
+            ops_timing=ops_timing,
         )
 
     def finish_housekeeping(
@@ -287,6 +293,7 @@ class SpeedTriggeredCapture(TriggerStrategy):
                 logger.info("[TRIGGER] Buffer captured %.1fms after trigger", total_delay_ms)
 
                 if capture:
+                    capture.trigger_type = "speed"
                     # Validate capture has ball speed
                     timeline = processor.process_standard(capture)
                     outbound = [
@@ -361,6 +368,8 @@ class SoundTrigger(TriggerStrategy):
         self,
         pre_trigger_segments: int = 12,
         source: str = "sound",
+        *,
+        sync_current_capture: bool = True,
     ):
         """
         Initialize sound trigger.
@@ -382,6 +391,7 @@ class SoundTrigger(TriggerStrategy):
             )
         self.source = source
         self.label = self.SOURCE_LABELS[source]
+        self.sync_current_capture = sync_current_capture
         # Post-dump clock sync + re-arm of the previous accepted shot, run off
         # the shot's critical path (see wait_for_trigger).
         self._housekeeping: Optional[threading.Thread] = None
@@ -390,6 +400,59 @@ class SoundTrigger(TriggerStrategy):
         # last fresh sync: corrects first-byte timing when no sync is fresh.
         self._first_byte_bias_s: Optional[float] = None
         self._bias_lock = threading.Lock()
+        self._gate_edge_lock = threading.Lock()
+        self._last_gate_edge_time: Optional[float] = None
+
+    def notify_gate_edge(self, timestamp: Optional[float] = None) -> None:
+        """Record a BCM17 GATE edge, the same edge that drives the OPS HOST_INT.
+
+        Called from the GPIO observer, so it only stores the time.
+        """
+        edge_time = time.time() if timestamp is None else float(timestamp)
+        with self._gate_edge_lock:
+            self._last_gate_edge_time = edge_time
+
+    def _gate_edge_time(self) -> Optional[float]:
+        with self._gate_edge_lock:
+            return self._last_gate_edge_time
+
+    def _rearm_after_empty_wait(self, radar: "OPS243Radar", capture_timer: OpsCaptureTimer):
+        """Re-arm after a wait that ended without a capture.
+
+        After a dump the board sits idle until PA, so a lost dump needs a re-arm.
+        """
+        outcome = getattr(radar, "last_hardware_trigger_outcome", None)
+        if outcome == "missed_edge":
+            edge_time = getattr(radar, "last_hardware_trigger_missed_edge_timestamp", None)
+            logger.warning("[TRIGGER] GATE edge produced no OPS dump — re-arming the radar")
+            self._append_diagnostic(
+                accepted=False,
+                reason="edge_without_dump",
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
+            )
+            self._diagnostics[-1]["gate_edge_timestamp"] = edge_time
+        elif outcome == "discarded_dump":
+            discarded = getattr(radar, "last_hardware_trigger_discarded_bytes", 0)
+            logger.warning(
+                "[TRIGGER] OPS dump arrived without its start (%d bytes) — re-arming the radar",
+                discarded,
+            )
+            self._append_diagnostic(
+                accepted=False,
+                reason="dump_discarded",
+                response_bytes=discarded,
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
+            )
+        else:
+            # Idle timeouts of the IWR6843 self-trigger are routine: logged at debug.
+            idle_level = logging.INFO if self.source == "sound" else logging.DEBUG
+            logger.log(
+                idle_level, "[TRIGGER] %s timeout — no trigger received; re-arming", self.label
+            )
+        try:
+            radar.rearm_rolling_buffer(self.pre_trigger_segments)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning("[TRIGGER] Re-arm after an empty wait failed", exc_info=True)
 
     @staticmethod
     def _clock_sync_last_read_host_time(clock_sync: dict) -> Optional[float]:
@@ -617,14 +680,20 @@ class SoundTrigger(TriggerStrategy):
             idle_level, "[TRIGGER] Waiting for %s (timeout=%.0fs)...", self.label.lower(), timeout
         )
 
+        capture_timer = OpsCaptureTimer.start()
         response = radar.wait_for_hardware_trigger(
             timeout=timeout,
             cancel_event=cancel_event,
-            on_first_byte=capture_started_callback,
+            on_first_byte=lambda: capture_timer.first_marker_callback(capture_started_callback),
+            gate_edge_time=self._gate_edge_time,
         )
+        capture_timer.response_completed()
 
         if not response:
-            logger.log(idle_level, "[TRIGGER] %s timeout — no trigger received", self.label)
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info("[TRIGGER] %s wait cancelled", self.label)
+                return None
+            self._rearm_after_empty_wait(radar, capture_timer)
             return None
 
         response_len = len(response)
@@ -648,6 +717,10 @@ class SoundTrigger(TriggerStrategy):
             response,
             first_byte_timestamp=first_byte_timestamp,
         )
+        if capture is not None:
+            capture.trigger_type = "sound"
+            evidence = getattr(radar, "last_hardware_capture_evidence", None)
+            capture.capture_id = evidence.get("capture_id") if evidence else None
 
         if not capture:
             radar.rearm_rolling_buffer(self.pre_trigger_segments)
@@ -658,6 +731,7 @@ class SoundTrigger(TriggerStrategy):
                 accepted=False,
                 reason="parse_failed",
                 response_bytes=response_len,
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
             )
             return None
 
@@ -687,24 +761,25 @@ class SoundTrigger(TriggerStrategy):
                 accepted=False,
                 reason="no_outbound_speed",
                 response_bytes=response_len,
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
             )
             return None
 
-        # Accepted. Time the shot from what is already known, hand it over at
-        # once, and do the post-dump wire talk on a helper thread: clock sync
-        # while the radar is still idle, then re-arm last (the net-impact
-        # deadlock ordering). That housekeeping took ~1.35 s per shot and none
-        # of it is needed to compute the shot. The next wait_for_trigger joins
-        # the helper before reading, so re-arm always completes first.
-        self._apply_provisional_timestamp(radar, capture)
-        self._housekeeping_error = None
-        self._housekeeping = threading.Thread(
-            target=self._post_dump_housekeeping,
-            args=(radar, dataclasses.replace(capture)),
-            name="ops-post-dump-housekeeping",
-            daemon=True,
-        )
-        self._housekeeping.start()
+        if self.sync_current_capture:
+            self._select_clock_sync_for_capture(radar, capture)
+            radar.rearm_rolling_buffer(self.pre_trigger_segments)
+            if capture.first_byte_timestamp is not None and capture.trigger_timestamp is None:
+                capture.apply_trigger_timestamp_from_first_byte()
+        else:
+            self._apply_provisional_timestamp(radar, capture)
+            self._housekeeping_error = None
+            self._housekeeping = threading.Thread(
+                target=self._post_dump_housekeeping,
+                args=(radar, dataclasses.replace(capture)),
+                name="ops-post-dump-housekeeping",
+                daemon=True,
+            )
+            self._housekeeping.start()
 
         if capture.trigger_timestamp is not None and capture.first_byte_timestamp is not None:
             logger.info(
@@ -727,6 +802,7 @@ class SoundTrigger(TriggerStrategy):
             accepted=True,
             reason="accepted",
             response_bytes=response_len,
+            ops_timing=capture_timer.ops_section(time.monotonic_ns()),
         )
 
         return capture
@@ -801,7 +877,7 @@ class SoundTrigger(TriggerStrategy):
 
 
 class HardwareTriggeredCapture(TriggerStrategy):
-    """Capture using the OPS243's internal speed trigger."""
+    """Capture using the OPS243-A native speed trigger."""
 
     def __init__(
         self,
@@ -828,35 +904,67 @@ class HardwareTriggeredCapture(TriggerStrategy):
         self.trigger_magnitude = trigger_magnitude
         self.sample_rate_ksps = sample_rate_ksps
 
+    def _decorate_latest_diagnostic(self, radar: "OPS243Radar", *, rearmed: bool) -> None:
+        if not self._diagnostics:
+            return
+        self._diagnostics[-1].update(
+            {
+                "trigger_source": "ops_internal_speed",
+                "firmware_version": getattr(radar, "_internal_trigger_firmware_version", None),
+                "speed_threshold_mph": self.trigger_threshold_mph,
+                "magnitude_threshold": self.trigger_magnitude,
+                "pre_trigger_segments": self.pre_trigger_segments,
+                "sample_rate_ksps": self.sample_rate_ksps,
+                "rearmed": rearmed,
+                "iwr_camera_fanout": "unavailable_no_qualified_trigger_edge",
+            }
+        )
+
     def wait_for_trigger(
         self,
         radar: "OPS243Radar",
         processor: RollingBufferProcessor,
         timeout: float = 30.0,
+        cancel_event: Optional[threading.Event] = None,
+        capture_started_callback: Optional[Callable[[], None]] = None,
     ) -> Optional[IQCapture]:
-        """Wait for one internal-trigger dump and return a valid capture."""
+        """Wait for one board-triggered dump, validate it, and re-arm."""
         logger.info(
             "[TRIGGER] Waiting for OPS hardware trigger >= %.1f mph (timeout=%.0fs)...",
             self.trigger_threshold_mph,
             timeout,
         )
 
+        capture_timer = OpsCaptureTimer.start()
         response = radar.wait_for_hardware_trigger(
             timeout=timeout,
-            discard_pending_input=False,
-            detect_orphaned_dump=True,
+            cancel_event=cancel_event,
+            on_first_byte=lambda: capture_timer.first_marker_callback(capture_started_callback),
         )
+        capture_timer.response_completed()
         if not response:
-            if getattr(radar, "last_hardware_trigger_orphaned_dump", False) is True:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info("[TRIGGER] OPS hardware trigger wait cancelled")
+                return None
+            if getattr(radar, "last_hardware_trigger_outcome", None) == "discarded_dump":
+                # A dump lost its start and the board went idle: only a PA re-arm brings it back.
+                discarded = getattr(radar, "last_hardware_trigger_discarded_bytes", 0)
+                logger.warning(
+                    "[TRIGGER] OPS dump arrived without its start (%d bytes) - re-arming the radar",
+                    discarded,
+                )
                 started_at = time.time()
-                self._rearm(radar)
+                rearmed = self._rearm(radar)
                 self._append_diagnostic(
                     accepted=False,
-                    reason="orphaned_dump",
+                    reason="dump_discarded",
+                    response_bytes=discarded,
                     trigger_latency_ms=(time.time() - started_at) * 1000.0,
+                    ops_timing=capture_timer.ops_section(time.monotonic_ns()),
                 )
+                self._decorate_latest_diagnostic(radar, rearmed=rearmed)
                 return None
-            logger.info("[TRIGGER] OPS hardware trigger timeout — no dump received")
+            logger.info("[TRIGGER] OPS hardware trigger timeout - no dump received")
             return None
 
         response_bytes = len(response)
@@ -873,6 +981,10 @@ class HardwareTriggeredCapture(TriggerStrategy):
                 response,
                 first_byte_timestamp=first_byte_timestamp,
             )
+            if capture is not None:
+                capture.trigger_type = "hardware"
+                evidence = getattr(radar, "last_hardware_capture_evidence", None)
+                capture.capture_id = evidence.get("capture_id") if evidence else None
         except Exception as error:  # pylint: disable=broad-exception-caught
             parse_error = error
             logger.warning("[TRIGGER] Hardware capture parse failed: %s", error, exc_info=True)
@@ -889,7 +1001,9 @@ class HardwareTriggeredCapture(TriggerStrategy):
                 reason="parse_failed",
                 response_bytes=response_bytes,
                 trigger_latency_ms=trigger_latency_ms,
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
             )
+            self._decorate_latest_diagnostic(radar, rearmed=rearmed)
             return None
 
         summary = self._summarize_capture_activity(processor, capture)
@@ -903,15 +1017,26 @@ class HardwareTriggeredCapture(TriggerStrategy):
                 reason="no_ball_speed",
                 response_bytes=response_bytes,
                 trigger_latency_ms=trigger_latency_ms,
+                ops_timing=capture_timer.ops_section(time.monotonic_ns()),
             )
+            self._decorate_latest_diagnostic(radar, rearmed=rearmed)
             logger.info(
-                "[TRIGGER] OPS hardware capture rejected — no outbound speed >= %.1f mph",
+                "[TRIGGER] OPS hardware capture rejected - no outbound speed >= %.1f mph",
                 self.min_ball_speed_mph,
             )
             return None
 
+        self._append_activity_diagnostic(
+            summary,
+            accepted=True,
+            reason="accepted",
+            response_bytes=response_bytes,
+            trigger_latency_ms=trigger_latency_ms,
+            ops_timing=capture_timer.ops_section(time.monotonic_ns()),
+        )
+        self._decorate_latest_diagnostic(radar, rearmed=rearmed)
         logger.info(
-            "[TRIGGER] OPS hardware capture accepted — peak %.1f mph",
+            "[TRIGGER] OPS hardware capture accepted - peak %.1f mph",
             max(valid_outbound),
         )
         return capture

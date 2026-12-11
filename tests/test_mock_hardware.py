@@ -210,8 +210,9 @@ def test_phone_sees_processing_then_provisional_then_final(pi, monkeypatch):
     assert _processing_states(phone) == ["capturing", "calculating"]
 
 
-def test_enrichment_past_the_deadline_finalizes_as_skipped(pi, monkeypatch):
-    """What ``--mock-enrichment-ms`` above the 20 s deadline shows, sped up."""
+def test_enrichment_past_the_deadline_publishes_now_and_finalizes_late(pi, monkeypatch):
+    """``--mock-enrichment-ms`` past the 20 s deadline: the OPS-only shot publishes pending,
+    and the late result updates the same shot."""
     _run_enrichment_in_threads(monkeypatch)
     monkeypatch.setattr(server_module, "_SHOT_ENRICHMENT_DEADLINE_S", 0.2)
     monitor = _started_monitor(monkeypatch, enrichment_ms=1500)
@@ -221,12 +222,15 @@ def test_enrichment_past_the_deadline_finalizes_as_skipped(pi, monkeypatch):
 
     monitor.simulate_shot()
 
-    provisional, final = phone.wait_for_count(SHOT_CHARACTERISTIC_UUID, 2, timeout=10)
+    provisional, at_deadline, final = phone.wait_for_count(SHOT_CHARACTERISTIC_UUID, 3, timeout=10)
     assert provisional["enrichment"] == {"status": "pending"}
+    assert at_deadline["final"] is False
+    assert at_deadline["enrichment"] == {"status": "pending"}
+    assert at_deadline["club_path_deg"] is None
     assert final["final"] is True
-    assert final["enrichment"] == {"status": "skipped", "reason": "deadline"}
-    assert final["event_id"] == provisional["event_id"]
-    # Let the late enrichment finish so it cannot leak into the next test.
+    assert final["enrichment"] == {"status": "complete"}
+    assert final["club_path_deg"] is not None
+    assert provisional["event_id"] == at_deadline["event_id"] == final["event_id"]
     worker = server_module.shot_enrichment_task
     if worker is not None:
         worker.join(timeout=5)
@@ -265,3 +269,15 @@ def test_mock_enrichment_flag_is_validated_before_startup(monkeypatch, argv):
         server_module.main()
 
     assert exit_info.value.code == 2
+
+
+def test_simulated_attack_angle_is_the_clubs_typical_one(monkeypatch):
+    from openflight.clubs.physics import mock_attack_angle_mean_deg
+
+    monkeypatch.setattr(server_module.random, "gauss", lambda mean, _sd: mean)
+    monitor = _monitor()
+    monitor.start(shot_callback=lambda _shot: None)
+    for club in (ClubType.DRIVER, ClubType.IRON_7, ClubType.PW):
+        monitor.set_club(club)
+        shot = monitor.simulate_shot()
+        assert shot.club_angle_deg == pytest.approx(round(mock_attack_angle_mean_deg(club), 1))

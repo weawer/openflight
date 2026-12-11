@@ -9,6 +9,9 @@ Camera capture is experimental. Camera-assisted horizontal launch, club path,
 and attack angle must remain quality-gated until they are validated against a
 launch-monitor source of truth.
 
+The [speed contract](speed-contract.md) covers the OPS radial speed and the
+experimental total-speed correction.
+
 ## Supported Hardware
 
 The tested camera is an InnoMaker OV9281 monochrome global-shutter module on a
@@ -32,34 +35,34 @@ and camera board before applying power.
 Mount the camera rigidly and point it down the target line. The tested original
 assembly placed the camera directly above the IWR6843 antenna center, about
 `8.25 in` (`0.20955 m`) above the hitting surface. A laterally offset camera is
-also supported when its position is measured and passed to OpenFlight.
+also supported: its position comes from the enclosure's rig file
+(`--rig-geometry`), never from a flag.
 
-Measure horizontally from the radar antenna center used for radar height to the
-camera lens optical center. Pass that signed distance in meters:
-
-```bash
-scripts/start-kiosk.sh \
-  --camera-capture \
-  --camera-capture-lateral-offset-m 0.0762
-```
-
-The sign is defined while standing behind the unit and looking down the target
-line:
+The rig file gives the signed horizontal distance from the radar antenna center
+to the camera lens optical center. The sign is defined while standing behind the
+unit and looking down the target line:
 
 - Positive: camera is to target-right of the radar center.
 - Negative: camera is to target-left of the radar center.
 - Zero: camera and radar optical centers share the same vertical centerline.
 
-For reference, `3 in` is `0.0762 m`. Measure center-to-center rather than using
-enclosure edges. OpenFlight records this value with the session and uses it in
-camera-only ball depth, camera/IWR horizontal launch, Club Path, and Attack
-Angle geometry.
+OpenFlight records this value with the session and uses it in camera-only ball
+depth, camera/IWR horizontal launch, Club Path, and Attack Angle geometry.
 
-This physical distance is different from
-`--camera-capture-horizontal-offset-deg`. The meter value describes where the
-camera is mounted; the degree value corrects residual camera yaw or target-line
-alignment. Do not convert the physical separation into degrees, and do not use
+This physical distance is different from the setup's horizontal offset. The meter
+value describes where the camera is mounted; the degree value is the one
+horizontal offset, −(target yaw)
+(positive = boresight right of the target line; added to every horizontal angle,
+camera and IWR alike; see
+[target line reference](../how-it-works/positioning.md#target-line-reference)). Do not convert the physical separation into degrees, and do not use
 the degree setting as a substitute for the measured distance.
+
+The rig file also gives the forward separation: positive means the camera is
+ahead of the IWR reference, toward the ball (**+0.030 m** in the shipped v3 rig
+file). Club and ball
+reconstruction use this offset in camera position and camera-to-ball distance;
+the resting ball's slant range remains measured from the radar. The camera needs
+a rig file: without one the kiosk refuses `--camera-capture`.
 
 The useful image does not need to contain the golfer or the full shaft. It must
 contain:
@@ -101,6 +104,13 @@ uv sync --extra camera
 
 OpenCV is intentionally not installed for radar-only OpenFlight systems.
 
+The OV9281 is not auto-detected. Enable it in `/boot/firmware/config.txt`
+under `[all]`, using `dtoverlay=ov9281,cam0` when the ribbon is in CAM/DISP 0:
+
+```text
+dtoverlay=ov9281
+```
+
 Reboot after enabling or changing camera hardware:
 
 ```bash
@@ -141,7 +151,9 @@ sudo reboot
 ```
 
 The installer resolves the stock driver source matching the running Raspberry
-Pi kernel, builds only the `ov9282` module against the installed kernel headers,
+Pi kernel (from Raspberry Pi's `linux-source` package, or from its kernel branch
+on GitHub when that package is not yet published), builds only the `ov9282`
+module against the installed kernel headers,
 backs up the stock module, installs the patched module, and runs `depmod`. It
 also grants members of the `video` group access to the live vertical sensor
 position control. Kernel upgrades require rebuilding the module for the new
@@ -193,29 +205,19 @@ Use the preview to place the ball near the horizontal center and ensure the
 clubhead and expected launch corridor remain within the vertical window. The
 preview is rotated for the tested inverted camera mount.
 
-Small residual camera roll can be corrected without resampling the high-speed
-capture. Pass a clockwise-positive correction measured from a stationary
-full-field preview:
-
-```bash
-scripts/start-kiosk.sh \
-  --camera-capture \
-  --camera-capture-roll-deg 2.8
-```
-
-OpenFlight applies this value to the Camera-tab preview and to the pixel-ray
-geometry used by horizontal launch, Club Path, and Attack Angle. Saved raw
-frames remain unchanged so calibration can be revised during offline replay.
-Physical leveling is still preferred when practical because it preserves the
-entire usable area of a compact sensor crop.
+There is no typed roll correction: level the camera physically. Saved raw
+frames are never resampled, so calibration can be revised during offline replay.
 
 ## Camera Tab Controls
 
 When `--camera-capture` is enabled, the Camera tab keeps the preview visible
 beside an operator-control column. Exposure and analogue gain are selected
-automatically. The tab shows the current shutter, gain, impact-area brightness,
-contrast, motion-blur risk, and whether camera-assisted analysis is eligible.
-There is no manual exposure override in the UI.
+automatically from the resting ball (see *Automatic exposure* below). The tab
+shows the current shutter and gain, why they are what they are (**Ball-driven**,
+**Too bright**, **Too dark**, **Holding: no ball**, **Waiting for the ball**), the
+blur ceiling, the ball's signal and peak, the label too-bright or too-dark clips
+carry, and whether camera-assisted analysis is eligible. There is no manual
+exposure override in the UI.
 
 With the OpenFlight driver and the fixed `320x200` capture mode, **View up** and
 **View down** move the real sensor window in safe 10-pixel steps. Each move
@@ -231,31 +233,64 @@ camera restart and is intentionally not part of the live-control path.
 
 ## Automatic Exposure
 
-Lighting varies too much for one universal exposure. OpenFlight measures the
-center-lower impact region and selects from camera settings validated to fit
-inside the configured frame period.
+The rule: **use the lowest exposure unless more is needed**, with the resting ball
+as the light meter. The policy is `camera/swing_exposure.py`; its inputs and their
+derivation are in `config/swing_exposure.json`.
 
-At startup, the controller begins with the last good setting saved for the same
-resolution and frame rate. If that setting is not usable, it can jump several
-steps and recheck after `300 ms`, rather than waiting through one five-second
-step at a time. It makes at most three fast startup adjustments before shot
-capture is armed. The selected manual exposure and gain are then locked for the
-life of that camera runtime, so every replay in the session uses the same image
-controls. There is no periodic exposure monitoring after startup.
+- **Limits.** The kiosk reads each mode's exposure and gain range from the camera
+  and records it in `~/.config/openflight/camera-sensor-limits.json`. A camera that
+  reports no limits leaves the startup controls in place (status **unavailable**).
+- **Blur ceiling.** The longest exposure that keeps the club sharp: 4 mm of smear on
+  approach and 1 mm near impact at the measured club-edge speeds gives **294 µs**.
+  The policy never goes past it.
+- **Choosing a setting.** The ball's brightest part is aimed at 0.55 of clip, using
+  the shortest exposure (in steps of about √2) that some gain within the cap reaches.
+  Gain rises first; exposure lengthens only when the gain is capped.
+  - Still clipping at the shortest exposure and gain 1: clips are labelled **too
+    bright: shade the ball area (or an ND filter)**.
+  - Still too dark at the ceiling with the gain capped: clips are labelled **too
+    dark: add light**.
+  - Neither label blocks anything: the shot is analysed and labelled.
+- **Until locked.** About once a second, between clips, the kiosk measures the
+  resting ball in the setup's box and sets the controls for the next swing. A ball
+  between 0.40 and 0.75 of clip is left alone; a mild change waits for two looks
+  that agree; a clipped or too-dark ball moves at once. A passing ball whose
+  setting is held locks the controls.
+- **Locked.** The controls are held still. After each shot (a clip an OPS shot
+  claims; a false trigger's clip is not used), the ball in that clip's own resting
+  frames is measured at the controls they were taken at, and any change is applied
+  for the next swing, never while a clip is being collected. The change lands when
+  the OPS shot claims the clip, a few seconds after impact and after the camera has
+  re-armed; outdoor shots were 25–46 s apart, so the next swing gets it. With no shot for
+  5 minutes, the live ball is measured once. No passing ball, a second change in a
+  row, a moved box or a restarted search goes back to measuring once a second.
+- **No ball.** The last setting is kept, with the reason. After about 3 s with no
+  ball, the policy sweeps its range one step brighter, then darker, until the ball
+  is found (status **Searching for the ball**); if none is, it holds the last good
+  setting and says **no ball found in the box (searched the full range)**.
+- **Decisions.** The last twenty, with their inputs, are in
+  `auto_exposure.recent_decisions` on `/api/camera/exposure-quality`, each with its
+  `trigger` (`seed`, `searching`, `after_shot` or `idle_recheck`); each clip's
+  metadata carries the decision in force at its trigger and the `metering_state`.
+- **Before the first ball.** `--camera-light-index` seeds the policy with the setup's
+  measured light. Without it the kiosk uses the light remembered from its last
+  ball-judged setting, else the startup `--camera-capture-exposure-us` ×
+  `--camera-capture-gain`.
 
-The last good setting is stored at:
+The last ball-judged setting and its light are stored at:
 
 ```text
 ~/.config/openflight/camera-exposure.json
 ```
 
-If the available lighting cannot produce a usable image, OpenFlight does not
-stop the camera. Preview and raw frame capture continue, but camera-assisted
-horizontal launch, Club Path, and Attack Angle are withheld for that shot.
-Horizontal launch falls back to the IWR6843 path. The Camera tab reports
-**Lighting needed** and **Radar fallback active** so the operator can add or
-redirect light. Restart OpenFlight after changing the lighting so startup
-calibration can select and lock a new setting.
+What it means in practice (6 mm lens):
+
+- **Indoors**, the policy typically ends at the blur ceiling with the gain capped,
+  the ball above the gate but under the 0.55 target. More light is the only way
+  to shorter exposures.
+- **In full sun**, 1280×800 sits at the sensor's shortest exposure. 640×400, twice
+  as bright, can clip there and is labelled too bright: shade the ball or fit an
+  ND filter.
 
 The standalone calibration sweep remains useful when diagnosing an unusual
 lighting installation:
@@ -367,6 +402,8 @@ directory together when copying a session for offline analysis.
 ## Troubleshooting
 
 ### No camera detected
+
+First confirm `/boot/firmware/config.txt` has the `dtoverlay=ov9281` line.
 
 1. Stop OpenFlight.
 2. Power the Pi off.

@@ -1,6 +1,11 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useState } from 'react';
 import { useCameraPointerDragScroll } from '../hooks/useCameraPointerDragScroll';
+import { useCameraStill } from '../hooks/useCameraStill';
+import type { SetupSnapshot } from '../hooks/useSetup';
 import type { CameraAutoExposureStatus, CameraCaptureSettings } from '../stores/useCameraStore';
+import type { Handed } from '../stores/useSystemStore';
+import { SetupPicture } from './setup/SetupPicture';
+import { confirmedBox } from './setup/setupOverlay';
 import { verticalViewTargets } from '../utils/cameraView';
 import { getServerOrigin } from '../utils/serverOrigin';
 import './CameraFeed.css';
@@ -9,6 +14,9 @@ interface CameraFeedProps {
   captureSettings: CameraCaptureSettings;
   captureSettingsError: string | null;
   onUpdateCaptureSettings: (settings: Partial<CameraCaptureSettings>) => void;
+  /** The kiosk's setup record: its confirmed box is drawn on the preview. */
+  setup?: SetupSnapshot | null;
+  handed?: Handed | null;
 }
 
 interface CaptureSettingsPanelProps {
@@ -16,15 +24,14 @@ interface CaptureSettingsPanelProps {
   exposureQuality: ExposureQuality | null;
   error: string | null;
   onUpdate: (settings: Partial<CameraCaptureSettings>) => void;
+  boxSet: boolean;
 }
 
+// The box is drawn on this preview in setup pixels: true only because the kiosk never rolls
+// it (test_the_preview_the_overlays_draw_on_is_not_rolled).
 const PREVIEW_URL = `${getServerOrigin()}/api/camera/preview.jpg`;
 const EXPOSURE_QUALITY_URL = `${getServerOrigin()}/api/camera/exposure-quality`;
 const PREVIEW_REFRESH_MS = 5000;
-const BALL_GUIDE_X_PCT = 50;
-const BALL_GUIDE_Y_PCT = 78;
-
-type PreviewState = 'checking' | 'available' | 'unavailable';
 
 interface ExposureQuality {
   sample_available: boolean;
@@ -37,13 +44,21 @@ interface ExposureQuality {
 }
 
 const AUTO_EXPOSURE_LABELS: Record<CameraAutoExposureStatus['status'], string> = {
-  ready: 'Ready',
-  adjusting: 'Adjusting',
-  lighting_required: 'Lighting needed',
+  seeded: 'Waiting for the ball',
+  ball_driven: 'Ball-driven',
+  too_bright: 'Too bright',
+  too_dark: 'Too dark',
+  holding_no_ball: 'Holding: no ball',
+  searching_for_ball: 'Searching for the ball',
   unavailable: 'Waiting',
+  manual: 'Manual',
 };
 
-function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: CaptureSettingsPanelProps) {
+function formatGain(gain: number | undefined): string {
+  return gain === undefined ? '—' : `${Math.round(gain * 100) / 100}`;
+}
+
+function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate, boxSet }: CaptureSettingsPanelProps) {
   const verticalOffset = settings.vertical_offset_px ?? 0;
   const verticalMin = settings.vertical_offset_min_px ?? verticalOffset;
   const verticalMax = settings.vertical_offset_max_px ?? verticalOffset;
@@ -52,10 +67,12 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
   const viewUpOffset = viewTargets.up;
   const viewDownOffset = viewTargets.down;
   const autoExposure = exposureQuality?.auto_exposure ?? settings.auto_exposure;
-  const exposureObservation = autoExposure?.observation;
+  const reading = autoExposure?.reading;
+  const blurCeiling = autoExposure?.blur_ceiling_us ?? autoExposure?.envelope?.blur_ceiling_us;
+  const sensorMin = autoExposure?.sensor_limits?.exposure_min_us ?? autoExposure?.envelope?.sensor_min_us;
   const exposureStatus = autoExposure?.capture_deferred
     ? 'Capturing shot'
-    : AUTO_EXPOSURE_LABELS[autoExposure?.status ?? 'unavailable'];
+    : (AUTO_EXPOSURE_LABELS[autoExposure?.status ?? 'unavailable'] ?? autoExposure?.status);
 
   return (
     <aside className="camera-settings">
@@ -73,7 +90,11 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
         <section className="camera-settings__section">
           <div className="camera-settings__section-title">
             <span>Sensor view</span>
-            <small>real 320 × 200 crop</small>
+            <small>
+              {settings.width && settings.height
+                ? `${settings.width} × ${settings.height} sensor window`
+                : 'Sensor window'}
+            </small>
           </div>
           <div className="camera-settings__view-controls">
             <button
@@ -99,8 +120,8 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
 
         <section className="camera-settings__section">
           <div className="camera-settings__section-title">
-            <span>Automatic exposure</span>
-            <small>calibrates once at startup</small>
+            <span>Swing exposure</span>
+            <small>metered on the resting ball before every swing</small>
           </div>
           <div
             className={`camera-settings__auto-status camera-settings__auto-status--${autoExposure?.status ?? 'unavailable'}`}
@@ -118,17 +139,26 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
             </div>
             <div>
               <dt>Gain</dt>
-              <dd>{autoExposure?.gain ?? settings.gain ?? '—'}×</dd>
+              <dd>{formatGain(autoExposure?.gain ?? settings.gain)}×</dd>
             </div>
             <div>
-              <dt>Impact median</dt>
-              <dd>{exposureObservation?.median ?? '—'}</dd>
+              <dt>Blur ceiling</dt>
+              <dd>{blurCeiling ? `${blurCeiling} µs` : '—'}</dd>
             </div>
             <div>
-              <dt>Contrast</dt>
-              <dd>{exposureObservation?.contrast ?? exposureQuality?.contrast ?? '—'}</dd>
+              <dt>Ball</dt>
+              <dd>
+                {reading
+                  ? `${Math.round(reading.signal_dn)} DN · peak ${reading.peak_fraction.toFixed(2)}`
+                  : 'not seen'}
+              </dd>
             </div>
           </dl>
+          {autoExposure?.frame_label && (
+            <p className="camera-settings__frame-label">
+              Frames labelled: <strong>{autoExposure.frame_label}</strong>
+            </p>
+          )}
           <div
             className={`camera-settings__analysis-state ${autoExposure?.analysis_eligible ? 'camera-settings__analysis-state--ready' : ''}`}
           >
@@ -140,21 +170,19 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
             </span>
           </div>
           <p className="camera-settings__note">
-            Motion blur risk: <strong>{autoExposure?.motion_blur_risk ?? 'checking'}</strong>. Add or redirect light if
-            the camera reaches its limit.
+            Shortest exposure first, gain before exposure, never past the blur ceiling
+            {sensorMin ? ` (the sensor's shortest is ${sensorMin} µs)` : ''}. Too bright at the shortest: shade the ball
+            area or fit an ND filter. Too dark at the ceiling: add light. Clips are labelled, never blocked.
           </p>
         </section>
 
         <section className="camera-settings__section">
           <div className="camera-settings__section-title">
-            <span>Ball placement guide</span>
-            <small>fixed recommendation</small>
+            <span>Ball box</span>
           </div>
-          <div className="camera-settings__ball-guide-position">50% across · 78% down</div>
-          <p className="camera-settings__note">
-            Adjust the physical setup or sensor view until the center of the ball sits on the +. This leaves room above
-            the ball for club and launch tracking.
-          </p>
+          <div className="camera-settings__ball-guide-position">
+            {boxSet ? 'Confirmed on the Setup tab' : 'Not set: confirm the ball in the box on the Setup tab'}
+          </div>
         </section>
 
         <section className="camera-settings__section camera-settings__section--summary">
@@ -203,57 +231,40 @@ function CaptureSettingsPanel({ settings, exposureQuality, error, onUpdate }: Ca
  * still refreshed every 5 s from the concurrent preview stream. The raw
  * rolling buffer keeps running, so shots are never missed while viewing.
  */
-export function CameraFeed({ captureSettings, captureSettingsError, onUpdateCaptureSettings }: CameraFeedProps) {
+export function CameraFeed({
+  captureSettings,
+  captureSettingsError,
+  onUpdateCaptureSettings,
+  setup = null,
+  handed = null,
+}: CameraFeedProps) {
   useCameraPointerDragScroll();
-  const [previewState, setPreviewState] = useState<PreviewState>('checking');
-  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const {
+    state: previewState,
+    src: previewSrc,
+    updatedAt: lastUpdated,
+  } = useCameraStill(PREVIEW_URL, PREVIEW_REFRESH_MS);
   const [exposureQuality, setExposureQuality] = useState<ExposureQuality | null>(null);
-  const crosshairStyle = {
-    '--camera-crosshair-x': `${BALL_GUIDE_X_PCT}%`,
-    '--camera-crosshair-y': `${BALL_GUIDE_Y_PCT}%`,
-  } as CSSProperties;
+  const box = confirmedBox(setup);
 
+  // the exposure is read after each new frame, as the frame it describes
   useEffect(() => {
+    if (!lastUpdated) return undefined;
     let cancelled = false;
-    let objectUrl: string | null = null;
-    let timer: ReturnType<typeof setInterval> | null = null;
-
-    const refresh = async () => {
+    (async () => {
       try {
-        const response = await fetch(`${PREVIEW_URL}?t=${Date.now()}`, { cache: 'no-store' });
-        if (cancelled) return;
-        if (response.status === 404) {
-          setPreviewState('unavailable');
-          if (timer) clearInterval(timer);
-          return;
-        }
-        if (!response.ok) return;
-        const blob = await response.blob();
-        if (cancelled) return;
-        const nextUrl = URL.createObjectURL(blob);
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
-        objectUrl = nextUrl;
-        setPreviewSrc(nextUrl);
-        setLastUpdated(new Date());
-        setPreviewState('available');
         const qualityResponse = await fetch(`${EXPOSURE_QUALITY_URL}?t=${Date.now()}`, { cache: 'no-store' });
         if (qualityResponse.ok && !cancelled) {
           setExposureQuality(await qualityResponse.json());
         }
       } catch {
-        // Keep the last frame and retry after a transient network failure.
+        // Keep the last reading and retry with the next frame.
       }
-    };
-
-    refresh();
-    timer = setInterval(refresh, PREVIEW_REFRESH_MS);
+    })();
     return () => {
       cancelled = true;
-      if (timer) clearInterval(timer);
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, []);
+  }, [lastUpdated]);
 
   if (previewState === 'available' || previewState === 'checking') {
     return (
@@ -277,32 +288,8 @@ export function CameraFeed({ captureSettings, captureSettingsError, onUpdateCapt
         <div className="camera-feed__workspace">
           <div className="camera-feed__preview-column">
             {previewSrc ? (
-              <div className="camera-feed__stream" style={crosshairStyle}>
-                <img src={previewSrc} alt="Camera preview" className="camera-feed__video" />
-                <svg
-                  className="camera-feed__crosshair"
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                >
-                  <line
-                    x1={BALL_GUIDE_X_PCT}
-                    y1="0"
-                    x2={BALL_GUIDE_X_PCT}
-                    y2="100"
-                    vectorEffect="non-scaling-stroke"
-                    className="camera-feed__hairline"
-                  />
-                  <line
-                    x1="0"
-                    y1={BALL_GUIDE_Y_PCT}
-                    x2="100"
-                    y2={BALL_GUIDE_Y_PCT}
-                    vectorEffect="non-scaling-stroke"
-                    className="camera-feed__hairline"
-                  />
-                </svg>
-                <div className="camera-feed__center-cross" aria-hidden="true" />
+              <div className="camera-feed__stream">
+                <SetupPicture src={previewSrc} alt="Camera preview" handed={handed} box={box} />
                 <div className="camera-feed__overlay">
                   <div className="camera-feed__status">Rolling buffer remains armed</div>
                 </div>
@@ -319,6 +306,7 @@ export function CameraFeed({ captureSettings, captureSettingsError, onUpdateCapt
             exposureQuality={exposureQuality}
             error={captureSettingsError}
             onUpdate={onUpdateCaptureSettings}
+            boxSet={box !== null}
           />
         </div>
       </div>

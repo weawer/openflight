@@ -1,0 +1,84 @@
+{
+  "schema": "openflight.shot_metrics.catalog",
+  "version": 1,
+  "labels": ["measured", "calculated", "model_geometry", "estimated", "experimental", "not_measured"],
+  "metrics": [
+    {
+      "id": "ball_speed",
+      "label": "Ball speed (radial)",
+      "group": "ball",
+      "unit": "mph",
+      "pending": null
+    },
+    {
+      "id": "launch_vertical",
+      "label": "Vertical launch",
+      "group": "ball",
+      "unit": "deg",
+      "pending": null
+    },
+    {
+      "id": "launch_horizontal",
+      "label": "Horizontal launch",
+      "group": "ball",
+      "unit": "deg",
+      "pending": null
+    },
+    {
+      "id": "spin_rate",
+      "label": "Spin rate",
+      "group": "ball",
+      "unit": "rpm",
+      "pending": null
+    },
+    {
+      "id": "spin_axis",
+      "label": "Spin axis",
+      "group": "ball",
+      "unit": "deg",
+      "pending": null
+    },
+    {
+      "id": "smash_factor",
+      "label": "Smash (radial)",
+      "group": "ball",
+      "unit": "",
+      "pending": null
+    },
+    {
+      "id": "ball_range",
+      "label": "Ball distance",
+      "group": "ball",
+      "unit": "m",
+      "pending": null
+    },
+    {
+      "id": "carry",
+      "label": "Carry",
+      "group": "flight",
+      "unit": "yd",
+      "pending": null
+    },
+    {
+      "id": "club_speed",
+      "label": "Club speed (radial)",
+      "group": "club",
+      "unit": "mph",
+      "pending": null
+    },
+    {
+      "id": "club_path",
+      "label": "Club path",
+      "group": "club",
+      "unit": "deg",
+      "pending": null
+    },
+    {
+      "id": "attack_angle",
+      "label": "Attack angle",
+      "group": "club",
+      "unit": "deg",
+      "pending": null
+    }
+  ]
+}

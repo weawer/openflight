@@ -15,7 +15,15 @@ from ..clubs import ClubType
 from ..clubs.physics import get_club_physics
 from ..launch_monitor import Shot, estimate_carry_distance, summarize_shots
 from ..ops243 import OPS243Radar, SpeedReading
+from ..ops_speed_track import ops_speed_track
 from ..session_logger import get_session_logger, log_session_error
+from ..timing import (
+    clone_stage_timing,
+    measured_stage,
+    new_stage_timing,
+    set_legacy_provenance,
+)
+from .motion_tracks import DopplerMotion, buffer_coverage
 from .processor import RollingBufferProcessor
 from .trigger import create_trigger
 from .types import ProcessedCapture, SpeedTimeline
@@ -229,6 +237,7 @@ class RollingBufferMonitor:
         """
         radar_kwargs = {} if ops_baud is None else {"uart_baud": ops_baud}
         self.radar = OPS243Radar(port=port, **radar_kwargs)
+        self.radar.capture_evidence_callback = self._log_ops_capture_evidence
         self.processor = RollingBufferProcessor(sample_rate=sample_rate_ksps * 1000)
         self.trigger_type = trigger_type
         self.sample_rate_ksps = sample_rate_ksps
@@ -244,6 +253,12 @@ class RollingBufferMonitor:
         self._shots: List[Shot] = []
         self._shot_sequence_number = 0
         self._current_club: ClubType = ClubType.DRIVER
+
+    @staticmethod
+    def _log_ops_capture_evidence(evidence):
+        session = get_session_logger()
+        if session is not None:
+            session.log_ops_capture_evidence(evidence)
 
     def connect(self) -> bool:
         """
@@ -266,7 +281,7 @@ class RollingBufferMonitor:
                 sample_rate_ksps=self.sample_rate_ksps,
             )
             logger.info(
-                "[MONITOR] Internal hardware trigger configured (threshold %.1f, S#%d, SM%d)",
+                "[MONITOR] OPS internal hardware trigger configured (threshold %.1f, S#%d, SM%d)",
                 self.trigger.trigger_threshold_mph,
                 self.trigger.pre_trigger_segments,
                 self.trigger.trigger_magnitude,
@@ -318,6 +333,11 @@ class RollingBufferMonitor:
 
     def get_radar_info(self) -> dict:
         """Get radar module information."""
+        if self.trigger_type == "hardware":
+            return {
+                "Product": "OPS243-A",
+                "Version": getattr(self.radar, "_internal_trigger_firmware_version", None),
+            }
         return self.radar.get_info()
 
     def start(
@@ -394,6 +414,8 @@ class RollingBufferMonitor:
         self.stop()
         if self._capture_thread is not None and self._capture_thread.is_alive():
             raise RuntimeError("Capture thread did not stop; radar was not reconfigured")
+        if not self.trigger.finish_housekeeping(timeout_s=0.0):
+            raise RuntimeError("Radar re-arm is still in progress; radar was not reconfigured")
 
         # The firmware's HOST_INT mode can break if switched via GS/GC.
         # Use only the same volatile preparation that sound-mode startup uses.
@@ -410,7 +432,9 @@ class RollingBufferMonitor:
             diagnostic_callback=callbacks[2],
             processing_callback=callbacks[3],
         )
-        logger.warning("[MONITOR] Manual OPS reinitialisation commands completed; trigger not yet verified")
+        logger.warning(
+            "[MONITOR] Manual OPS reinitialisation commands completed; trigger not yet verified"
+        )
 
     def _notify_processing(self, state: str) -> None:
         """Report shot-processing lifecycle without letting UI errors break capture."""
@@ -432,6 +456,18 @@ class RollingBufferMonitor:
         }
         event.setdefault("all_outbound_speeds", [])
         event.setdefault("all_inbound_speeds", [])
+        if updates.get("latency_ms") is not None:
+            stage_timing = clone_stage_timing(event.get("stage_timing"))
+            set_legacy_provenance(
+                stage_timing,
+                "latency_ms",
+                semantics=(
+                    "whole trigger strategy wall duration including golfer idle wait and capture"
+                ),
+                clock_domain="host_wall",
+                ambiguity="legacy field is not physical trigger-edge latency",
+            )
+            event["stage_timing"] = stage_timing
 
         try:
             session_logger = get_session_logger()
@@ -451,8 +487,9 @@ class RollingBufferMonitor:
                     ball_speed_mph=event.get("ball_speed_mph"),
                     club_speed_mph=event.get("club_speed_mph"),
                     spin_rpm=event.get("spin_rpm"),
-                    carry_yards=event.get("carry_yards"),
+                    table_carry_estimate_yards=event.get("table_carry_estimate_yards"),
                     latency_ms=event.get("latency_ms"),
+                    stage_timing=event.get("stage_timing"),
                 )
         except Exception:
             logger.warning("[MONITOR] Trigger event logging failed", exc_info=True)
@@ -478,17 +515,46 @@ class RollingBufferMonitor:
             "all_inbound_speeds": inbound,
         }
 
-    def _emit_diagnostics(self, wall_clock_ms: float = 0):
+    def _emit_diagnostics(
+        self,
+        wall_clock_ms: float = 0,
+        *,
+        fallback_ops_timing: Optional[dict] = None,
+        ensure_accepted: bool = False,
+    ):
         """Emit rejected triggers and retain accepted capture metadata."""
         diagnostics = self.trigger.drain_diagnostics()
         accepted_diagnostic = {}
 
         for diag in diagnostics:
             diag["trigger_type"] = self.trigger_type
-            # Use trigger's own edge-to-S! latency if measured,
-            # otherwise fall back to wall-clock (includes idle wait + serial transfer)
-            latency = diag.pop("trigger_latency_ms", None) or wall_clock_ms
+            strategy_latency = diag.get("trigger_latency_ms")
+            latency = strategy_latency or wall_clock_ms
             diag["latency_ms"] = latency
+            stage_timing = new_stage_timing()
+            stage_timing["ops"].update(fallback_ops_timing or {})
+            stage_timing["ops"].update(diag.pop("ops_timing", None) or {})
+            if strategy_latency is not None:
+                set_legacy_provenance(
+                    stage_timing,
+                    "trigger_latency_ms",
+                    semantics="OPS response parse and radar re-arm wall duration",
+                    clock_domain="host_wall",
+                    ambiguity="legacy name is not physical trigger-edge latency",
+                )
+                latency_semantics = "copied from legacy trigger_latency_ms"
+            else:
+                latency_semantics = (
+                    "whole trigger strategy wall duration including golfer idle wait and capture"
+                )
+            set_legacy_provenance(
+                stage_timing,
+                "latency_ms",
+                semantics=latency_semantics,
+                clock_domain="host_wall",
+                ambiguity="legacy field has trigger-mode-dependent semantics",
+            )
+            diag["stage_timing"] = stage_timing
 
             if diag["accepted"]:
                 accepted_diagnostic = diag
@@ -498,6 +564,25 @@ class RollingBufferMonitor:
                 diag,
                 accepted=False,
                 reason=diag.get("reason", ""),
+            )
+
+        if ensure_accepted and not accepted_diagnostic:
+            accepted_diagnostic = {
+                "trigger_type": self.trigger_type,
+                "accepted": True,
+                "reason": "accepted",
+                "latency_ms": wall_clock_ms,
+                "stage_timing": new_stage_timing(),
+            }
+            accepted_diagnostic["stage_timing"]["ops"].update(fallback_ops_timing or {})
+            set_legacy_provenance(
+                accepted_diagnostic["stage_timing"],
+                "latency_ms",
+                semantics=(
+                    "whole trigger strategy wall duration including golfer idle wait and capture"
+                ),
+                clock_domain="host_wall",
+                ambiguity="legacy field has trigger-mode-dependent semantics",
             )
 
         return accepted_diagnostic
@@ -511,6 +596,7 @@ class RollingBufferMonitor:
             trigger_latency_ms = 0.0
             try:
                 trigger_start = time.time()
+                trigger_started_ns = time.monotonic_ns()
 
                 # Wait for trigger and capture
                 # Use a long timeout so sound/hardware triggers can wait
@@ -521,33 +607,62 @@ class RollingBufferMonitor:
                     "timeout": 30.0,
                 }
                 capture_started = False
+                first_marker_ns = None
 
                 def on_capture_started() -> None:
-                    nonlocal capture_started
+                    nonlocal capture_started, first_marker_ns
                     capture_started = True
+                    if first_marker_ns is None:
+                        first_marker_ns = time.monotonic_ns()
                     self._notify_processing("capturing")
 
-                if self.trigger_type == "sound":
+                if self.trigger_type in ("sound", "hardware"):
                     trigger_kwargs["cancel_event"] = self._stop_event
                     trigger_kwargs["capture_started_callback"] = on_capture_started
                 capture = self.trigger.wait_for_trigger(**trigger_kwargs)
+                trigger_returned_ns = time.monotonic_ns()
 
                 if not self._running:
                     break
 
                 trigger_latency_ms = (time.time() - trigger_start) * 1000
+                fallback_ops_timing = new_stage_timing()["ops"]
+                fallback_ops_timing["blocking_operation"] = measured_stage(
+                    trigger_started_ns,
+                    trigger_returned_ns,
+                    "trigger_wait_started",
+                    "trigger_strategy_returned",
+                    includes_golfer_idle=True,
+                    interpretation="whole_blocking_operation_not_physical_edge_latency",
+                )
+                if first_marker_ns is not None:
+                    fallback_ops_timing["trigger_observation_wait"] = measured_stage(
+                        trigger_started_ns,
+                        first_marker_ns,
+                        "trigger_wait_started",
+                        "first_valid_dump_marker_observed",
+                        includes_golfer_idle=True,
+                        interpretation="host_wait_to_observation_not_physical_edge_latency",
+                    )
 
                 # Always drain trigger diagnostics (captures in-loop rejections)
-                trigger_diagnostic = self._emit_diagnostics(trigger_latency_ms)
+                trigger_diagnostic = self._emit_diagnostics(
+                    trigger_latency_ms,
+                    fallback_ops_timing=fallback_ops_timing,
+                    ensure_accepted=capture is not None,
+                )
 
                 if capture is None:
                     if capture_started:
                         self._notify_processing("failed")
                     continue
 
+                if capture.trigger_type is None:
+                    capture.trigger_type = self.trigger_type
                 # Process capture (FFT + speed/spin extraction)
                 self._notify_processing("calculating")
                 process_start = time.time()
+                process_started_ns = time.monotonic_ns()
                 processed = self.processor.process_capture(
                     capture,
                     expected_spin_for_ball_speed=lambda ball_speed_mph: (
@@ -558,7 +673,14 @@ class RollingBufferMonitor:
                     ),
                     club_type=self._current_club,
                 )
+                process_completed_ns = time.monotonic_ns()
                 process_ms = (time.time() - process_start) * 1000
+                trigger_diagnostic["stage_timing"]["ops"]["analysis"] = measured_stage(
+                    process_started_ns,
+                    process_completed_ns,
+                    "capture_analysis_started",
+                    "capture_analysis_completed",
+                )
                 logger.info("[MONITOR] process_capture: %.1fms", process_ms)
 
                 if processed is None:
@@ -597,6 +719,7 @@ class RollingBufferMonitor:
                 shot = self._create_shot(processed)
 
                 if shot:
+                    shot.stage_timing = trigger_diagnostic.get("stage_timing")
                     self._shot_sequence_number += 1
                     shot.shot_number = self._shot_sequence_number
                     self._shots.append(shot)
@@ -619,9 +742,24 @@ class RollingBufferMonitor:
                     # Log raw I/Q data and trigger events to session logger
                     session_logger = get_session_logger()
                     if session_logger:
+                        capture_stage_timing = clone_stage_timing(
+                            trigger_diagnostic.get("stage_timing")
+                        )
+                        set_legacy_provenance(
+                            capture_stage_timing,
+                            "trigger_latency_ms",
+                            semantics=(
+                                "whole trigger strategy wall duration including golfer idle wait "
+                                "and capture"
+                            ),
+                            clock_domain="host_wall",
+                            ambiguity="legacy field is not physical trigger-edge latency",
+                        )
                         # Log raw I/Q data for offline analysis
                         session_logger.log_rolling_buffer_capture(
                             shot_number=shot.shot_number,
+                            capture_id=capture.capture_id,
+                            trigger_type=capture.trigger_type,
                             sample_time=capture.sample_time,
                             trigger_time=capture.trigger_time,
                             i_samples=capture.i_samples,
@@ -667,6 +805,7 @@ class RollingBufferMonitor:
                                 else None
                             ),
                             trigger_latency_ms=trigger_latency_ms,
+                            stage_timing=capture_stage_timing,
                             first_byte_timestamp=capture.first_byte_timestamp,
                             trigger_timestamp=capture.trigger_timestamp,
                             trigger_timestamp_source=capture.trigger_timestamp_source,
@@ -713,12 +852,21 @@ class RollingBufferMonitor:
                                 processed.spin.phase_confirmed if processed.spin else False
                             ),
                             spin_rejection_reason=shot.spin_rejection_reason,
+                            processor_config=processed.processor_config,
                         )
 
                     self._record_trigger_event(
                         trigger_diagnostic,
-                        accepted=True,
-                        reason="accepted",
+                        accepted=not shot.native_strike_required,
+                        reason="strike_pending" if shot.native_strike_required else "accepted",
+                        **(
+                            {
+                                "capture_eligible": True,
+                                "strike_corroboration": shot.strike_corroboration,
+                            }
+                            if shot.native_strike_required
+                            else {}
+                        ),
                         # Correlation key used when the slower IWR6843 result
                         # enriches this same UI history row.
                         timestamp=shot.timestamp.isoformat(),
@@ -740,7 +888,8 @@ class RollingBufferMonitor:
                         spin_phase_snr=shot.spin_phase_snr,
                         spin_phase_agreement_pct=shot.spin_phase_agreement_pct,
                         spin_phase_confirmed=shot.spin_phase_confirmed,
-                        carry_yards=shot.estimated_carry_yards,
+                        # diagnostic only: the ball-speed table at detection, never the shot's carry
+                        table_carry_estimate_yards=shot.estimated_carry_yards,
                     )
                     trigger_event_recorded = True
 
@@ -750,11 +899,14 @@ class RollingBufferMonitor:
                         callback_ms = (time.time() - callback_start) * 1000
                         total_ms = (time.time() - trigger_start) * 1000
                         logger.info(
-                            "[SHOT] #%d: ball=%.1f mph, club=%s, carry=%s yds | "
+                            "[SHOT] #%d: ball=%.1f mph, club=%s, %s=%s yds | "
                             "trigger=%.0fms, process=%.0fms, callback=%.0fms, total=%.0fms",
                             shot.shot_number,
                             shot.ball_speed_mph,
                             "%.1f" % shot.club_speed_mph if shot.club_speed_mph else "N/A",
+                            "diagnostic table carry (before launch angle)"
+                            if shot.launch_angle_vertical is None
+                            else "diagnostic table carry",
                             "%.0f" % shot.estimated_carry_yards
                             if shot.estimated_carry_yards
                             else "N/A",
@@ -874,10 +1026,12 @@ class RollingBufferMonitor:
                 if capture.trigger_timestamp is not None
                 else capture.first_byte_timestamp
             )
-            impact_timestamp = trigger_epoch
-
+            sound_capture = capture.trigger_type == "sound" or (
+                capture.trigger_type is None and self.trigger_type == "sound"
+            )
             impact_timestamp_kld7 = self._impact_epoch_from_processed(processed)
-            if impact_timestamp_kld7 is None:
+            impact_timestamp = trigger_epoch if sound_capture else impact_timestamp_kld7
+            if impact_timestamp_kld7 is None and sound_capture:
                 impact_timestamp_kld7 = trigger_epoch
 
         # Create shot with extended fields
@@ -912,7 +1066,19 @@ class RollingBufferMonitor:
             spin_rejection_reason=spin_rejection_reason,
             mode="rolling-buffer",
         )
+        # the OPS readings around impact, kept for a model that projects the speed
+        shot.ops_speed_track = ops_speed_track(processed)
+        if isinstance(processed.motion, DopplerMotion) and processed.capture is not None:
+            shot.ops_buffer_coverage = buffer_coverage(
+                processed.motion, len(processed.capture.i_samples), self.processor.SAMPLE_RATE
+            )
 
+        identity = getattr(processed.capture, "_native_strike_identity", None)
+        if identity is not None:
+            from ..strike_corroboration import pending
+
+            shot.native_strike_required = True
+            shot.strike_corroboration = pending(identity)
         return shot
 
     @staticmethod
@@ -922,8 +1088,10 @@ class RollingBufferMonitor:
         if capture is None or capture.trigger_timestamp is None:
             return None
 
+        if processed.impact_source == "sound_trigger" and capture.trigger_type != "sound":
+            return None
         if processed.impact_timestamp_ms is None:
-            return capture.trigger_timestamp
+            return capture.trigger_timestamp if capture.trigger_type == "sound" else None
 
         impact_delta_ms = processed.impact_timestamp_ms - capture.trigger_offset_ms
         return capture.trigger_timestamp + impact_delta_ms / 1000.0
@@ -1000,11 +1168,13 @@ class RollingBufferMonitor:
 
     def get_session_stats(self) -> dict:
         """Get statistics for the current session."""
-        return summarize_shots(self._shots, mode="rolling-buffer")
+        return summarize_shots(self.get_shots(), mode="rolling-buffer")
 
     def get_shots(self) -> List[Shot]:
         """Get all detected shots."""
-        return self._shots.copy()
+        from ..strike_corroboration import accepted
+
+        return [shot for shot in self._shots if accepted(shot)]
 
     def clear_session(self):
         """Clear all recorded shots."""

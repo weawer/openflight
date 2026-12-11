@@ -1,16 +1,16 @@
 # LIS3DH Inclinometer Setup
 
 OpenFlight can use an LIS3DH accelerometer mounted to the enclosure base to
-measure whether the rig is level. The measured enclosure pitch is added to the
-fixed IWR6843 antenna mounting angle for each shot.
+measure whether the rig is level. For each shot, the enclosure's pitch departure
+corrects the camera's pose and the fixed IWR6843 antenna mounting angle; its roll
+is applied too once the unit's tilt check has verified and zeroed the roll.
 
 This is an optional feature. It is disabled unless `--inclinometer` is passed.
-The server flag requires `--iwr6843`; use the standalone tools when testing the
-LIS3DH without the radar.
+It works with the camera alone, the IWR6843 alone, or both; the shot record
+names the sensors a reading corrected (`applied_to`).
 
-If the sensor is missing, moving, stale, or temporarily unreadable, OpenFlight
-keeps the shot and uses the configured IWR6843 tilt without an enclosure
-correction.
+If the sensor is missing, unsteady, stale, or temporarily unreadable, or the unit
+moved, OpenFlight keeps the shot without an enclosure correction.
 
 ## What To Buy
 
@@ -130,7 +130,9 @@ The **VIN / 3Vo / GND / SCL / SDA / INT** edge faces you. Plug the cable into
 the STEMMA QT port on the right-hand side, which is nearer the Pi. Both ports
 are identical.
 
-X/roll is recorded but is not currently applied to the launch-angle correction.
+Roll is `atan2(X, hypot(Y, Z))`, positive when the target-right side is up.
+It is applied after the unit has verified and zeroed the roll. See
+[Current Limitations](#current-limitations).
 
 ![The prototype LIS3DH screwed to the enclosure floor, with its cable in a STEMMA QT port.](../assets/lis3dh-mounted-photo.jpg)
 
@@ -223,10 +225,11 @@ uv run python scripts/hardware-test/read_lis3dh.py \
 uv run python scripts/hardware-test/read_lis3dh.py --address 0x19
 ```
 
-## Calibrate The Zero Offset
+## Check The Sensor's Bias
 
-The zero offset corrects only the LIS3DH's own mounting and sensor bias. It does
-not include the TI board's fixed mounting angle.
+The kiosk takes no typed zero offset. The calibration helper still measures the
+LIS3DH's own mounting and sensor bias, as a check: a large bias means the sensor
+is not seated flat in the enclosure.
 
 1. Put the complete enclosure on a firm, stationary surface.
 2. Measure that surface in the radar tilt direction with a phone level app.
@@ -244,26 +247,15 @@ The script averages 50 samples and prints a value such as:
 ```text
 Raw pitch mean: -1.401deg (std dev 0.071deg)
 Reference pitch: +0.100deg
-Recommended flag: --inclinometer-zero-offset +1.501
+Bias: +1.501deg (a check; the kiosk takes no typed zero offset)
 ```
 
-Record that value in the launch command. The current implementation does not
-write a calibration file.
+## The Fixed IWR6843 Tilt
 
-## Measure The Fixed IWR6843 Tilt
-
-Measure the TI antenna face relative to the enclosure base, not relative to the
-floor under the rig. Pass that fixed mounting angle through
-`--iwr6843-tilt-deg`.
-
-For the prototype's measured `11.5` degree mounting angle:
-
-```bash
---iwr6843-tilt-deg 11.5
-```
-
-Do not add the current floor slope to this number. The LIS3DH supplies that
-runtime correction.
+The TI antenna face's mounting angle relative to the enclosure base comes only
+from the enclosure's rig file (`iwr_boresight_pitch_deg`, read through
+`--rig-geometry`). It is not a flag. It does not include the current floor slope;
+the LIS3DH supplies that runtime correction.
 
 !!! note "Saved phone calibration"
 
@@ -279,24 +271,83 @@ runtime correction.
 Example production startup:
 
 ```bash
-scripts/start-kiosk.sh \
-  --iwr6843 \
-  --iwr6843-tilt-deg 11.5 \
-  --inclinometer \
-  --inclinometer-zero-offset 1.5
+scripts/start-kiosk.sh --iwr6843 --inclinometer
 ```
+
+`start-kiosk.sh` passes `config/enclosure_v3_rig_geometry.json` unless another
+`--rig-geometry` file is given.
 
 At startup, OpenFlight prints the raw enclosure pitch, calibrated pitch,
 configured IWR tilt, and effective IWR tilt. It then samples the LIS3DH at 10 Hz.
 
 For each shot, OpenFlight:
 
-1. Selects the newest stable LIS3DH snapshot timestamped before impact.
-2. Rejects snapshots after motion, sensor errors, or more than two seconds old.
-3. Adds calibrated enclosure pitch to the configured IWR tilt.
-4. Uses a per-shot copy of the IWR calibration so shared calibration is never
+1. Takes the newest stable LIS3DH snapshot before the swing. Within two seconds
+   of impact and steady through it, it is used at once (`rule: recent_stable`).
+2. Otherwise, up to 60 seconds old, or shaken by the swing, it is used once the
+   first quiet snapshot after impact agrees with it in pitch and roll
+   (`rule: confirmed_after_impact`). The shot waits at most a second for it; an
+   OPS-only kiosk never waits.
+3. Gives no correction when the unit moved (`status: moved`, "the unit moved"),
+   when nothing confirms it (`unconfirmed`), or past 60 seconds (`stale`).
+4. Replaces that one eight-sample reading with the unit's steady average when
+   there is one and the two agree (`gravity_source: steady_average`; otherwise
+   `single_window`). See below.
+5. Corrects the camera pose and the IWR tilt by the pitch's departure from the
+   rig's expected pitch, and on a verified, zeroed unit both by the roll.
+6. Uses a per-shot copy of the IWR calibration so shared calibration is never
    mutated.
-5. Continues with the configured IWR tilt if correction cannot be applied.
+
+### The steady average
+
+One eight-sample reading is good to about 0.14° (a LIS3DH sample scatters about
+0.35°), which is 5 mm of ball height at 2 m. A unit that has not moved gives
+thousands of samples, and their mean is good to about 0.01°.
+
+- A sample is kept only when every window that held it was stationary, so a
+  swing's shake never enters the average.
+- Going back from the impact, readings are kept while their pitch and roll
+  agree with the newest half minute kept (within 0.1°, or four standard errors
+  if that is more), for at most five minutes. The first stretch that disagrees
+  ends the average there: the unit moved or drifted (`ended_by:
+  readings_disagree`).
+- The newest second kept, then the newest two, four and so on, are each put
+  against all the older readings kept. Where they disagree, the newest alone
+  are the average. A move with no shake shows soonest this way.
+- A hard shake (a window scattering over twice the stability limit, or off
+  one g) or a second without a sample may have been the unit being moved.
+  Nothing older is kept until there is half a minute of readings since and
+  they agree with the half minute before it (`ended_by: possible_move` until
+  then). With nothing kept since, there is no average at all, unless the shake
+  was in the last two seconds before impact: that is the swing's, and the
+  selection rule above answers for it.
+- The average is not applied when it disagrees with the shot's own reading
+  (`steady_not_applied`), and never when the shot has no reading at all.
+- It describes the unit, not the ball. No shot's ball position enters it.
+
+What to expect, from simulated units with this sensor's noise (0.37° a sample;
+60 units a case, 17 Nov 2026). One reading alone is 0.14° rms in every case.
+
+| The unit | Average's error (rms) |
+| --- | --- |
+| Stood still five minutes | 0.007° |
+| Handled (shaken), shot 8 s later | 0.05° |
+| Handled (shaken), shot 20 s later | 0.03° |
+| Sinking 0.1° a minute, no shake | 0.07° |
+| Moved 0.2° with no shake, 20 s before the shot | 0.05° |
+| Moved 0.2° with no shake, 10 s before the shot | 0.11° |
+| Moved 0.2° with no shake, 5 s before the shot | 0.18° |
+| Moved 0.3° with no shake, 2 s before the shot | 0.29° |
+
+The last two rows are the rule's known limit: a few seconds of samples cannot
+show a move of a few tenths of a degree, with or without the average. Leave
+the unit alone for ten seconds before a shot.
+
+Noise alone ends a still unit's average early on about 1 unit in 100; the
+shorter average is as true as the others. The standard error assumes the
+samples' noise is independent from one sample to the next. The four shots of
+the 27 Oct 2026 session are consistent with that, but it has not been checked
+against a raw LIS3DH log, and none of this has run on the hardware yet.
 
 ## Session Logging
 
@@ -311,12 +362,18 @@ Each `shot_detected` entry records:
 
 - Raw and calibrated pitch.
 - X, Y, Z, and gravity magnitude.
-- Reading timestamp and age at impact.
-- Stability/application status.
-- Configured and effective IWR tilt.
+- Reading timestamp and age at impact, and the rule that chose it.
+- Whether those are the steady average or one window (`gravity_source`), the
+  applied pitch's and roll's own standard errors (`pitch_reading_sigma_deg`,
+  `roll_reading_sigma_deg`), the average's length and sample count (`steady`),
+  and, beside an average, the shot's own eight-sample reading
+  (`window_reading`).
+- Status, reason, and the sensors it corrected (`applied_to`).
+- The unit's roll direction and zero (`roll_calibration`).
+- Configured and effective IWR tilt, and the effective IWR roll when applied.
 
-Common statuses are `stable`, `moving`, `stale`, `sensor_error`, and
-`no_stable_preimpact_reading`.
+Common statuses are `stable`, `moved`, `unconfirmed`, `stale`, `sensor_error`,
+and `no_stable_preimpact_reading`.
 
 ## Troubleshooting
 
@@ -366,12 +423,12 @@ reports that +Y points at the golfer, turn the board 180° so the Y arrow and th
 I2 / A1-A3 / SDO / CS pin row face the ball. A zero offset corrects bias; it
 should not be used to hide a reversed axis.
 
-### Pitch Is Noisy Or Shots Report `moving`
+### Pitch Is Noisy Or Shots Report `moved` Or `unconfirmed`
 
 - Tighten the sensor mounting.
 - Replace flexible foam tape with thin rigid tape or standoffs.
 - Keep the cable from pulling on the breakout.
-- Wait about one second after repositioning the rig before taking a shot.
+- Wait about ten seconds after repositioning the rig before taking a shot.
 - Check that gravity magnitude is close to `1.0g` in the readout.
 
 ### Shots Report `stale`
@@ -384,16 +441,20 @@ the configured IWR tilt.
 
 Confirm the inputs have distinct meanings:
 
-- `--iwr6843-tilt-deg`: TI antenna angle relative to the enclosure.
-- `--inclinometer-zero-offset`: LIS3DH calibration bias.
+- The rig file's `iwr_boresight_pitch_deg`: TI antenna angle relative to the
+  enclosure.
 - Runtime enclosure pitch: current enclosure angle relative to level.
 
-Do not put the floor slope into `--iwr6843-tilt-deg`, and do not put the TI board
-mounting angle into `--inclinometer-zero-offset`.
+The rig file's angle never includes the floor slope.
 
 ## Current Limitations
 
 - Pitch compensation uses the LIS3DH Y direction.
-- X/roll is logged but not yet applied to full 3D boresight compensation.
+- Roll is applied only on a unit that verified and zeroed it. The zero removes
+  the board's seat and the sensor's offset, not the camera's or the IWR's own
+  roll in the enclosure; those are not measured yet.
+- The stability gate checks the roll's scatter as well as the pitch's.
+- The IWR club path does not take the roll yet; its provenance says "roll not
+  applied".
 - Sensor bus, address, and calibration are command-line/runtime settings rather
   than a persisted rig configuration file.

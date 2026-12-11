@@ -1,25 +1,35 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useLayoutEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useSocket } from './hooks/useSocket';
-import { useSystemStore } from './stores/useSystemStore';
-import { useShotStore } from './stores/useShotStore';
+import { useSystemStore, type Handed } from './stores/useSystemStore';
+import { shotProcessingCoversResult, useShotStore } from './stores/useShotStore';
 import { useCameraStore } from './stores/useCameraStore';
 import { useDebugStore } from './stores/useDebugStore';
 import { useProfileStore } from './stores/useProfileStore';
 import { useHeroMetricStore } from './stores/useHeroMetricStore';
 import { useCameraReplayController } from './hooks/useCameraReplayController';
+import { useTargetLine } from './hooks/useTargetLine';
+import { useSetup } from './hooks/useSetup';
 import { socketService } from './services/socketService';
 import { DebugPanel } from './components/DebugPanel';
 import { DisplayMode } from './components/DisplayMode';
 import { SimShotBadges } from './components/SimShotBadges';
 import { SetupBanner } from './components/SetupBanner';
 import { OnboardMetrics } from './components/OnboardMetrics';
+import { SimNotSentNotice } from './components/SimNotSentNotice';
 import { ShotProcessingArea } from './components/ShotProcessingArea';
+import { ReadyLightBar } from './components/ReadyLight';
+import { uiExtensions } from './extensions';
 import { ShutdownDialog, type ShutdownState } from './components/ShutdownDialog';
 import { CameraReplayDialog } from './components/CameraReplayDialog';
+import { SetupView } from './components/setup/SetupView';
+import { NormalStartup } from './components/NormalStartup';
+import { needsSetup } from './components/setup/setupWords';
 import {
   CameraPanel,
+  ConditionsPanel,
   LivePanel,
+  MetricGroupPanel,
   ProfileNameDialog,
   ProfilesPanel,
   ClearSessionDialog,
@@ -35,26 +45,42 @@ import {
   trainingImplementSections,
   type PanelView,
 } from './components/panel';
-import { filterShotsByProfile } from './types/shot';
+import { filterShotsByProfile, latestShotWithClub } from './types/shot';
 import type { Profile } from './types/profile';
 import { getClubName } from './data/clubs';
+import { clubWithHand } from './utils/handedness';
 import { getTrainingImplementLabel } from './data/trainingImplements';
 import { unlockAudioCue } from './utils/audioCue';
 import { useLaunchDaddy, LaunchDaddyOverlay, LaunchDaddyBrand } from './components/LaunchDaddy';
 
 import { useI18n } from './i18n/useI18n';
+import { useUnitPreference } from './state/useUnitPreference';
 import './components/panel/panel.css';
 
 function AppContent() {
   const { t } = useI18n();
+  const { unitSystem } = useUnitPreference();
   const { shutdown, sleepScreen } = useSocket();
-  const { connected, mockMode, debugMode, latestSimShots, serverClub, iwrSetup } = useSystemStore(
+  const {
+    connected,
+    mockMode,
+    debugMode,
+    latestSimShots,
+    simShotNotSent,
+    serverClub,
+    handed,
+    handedSource,
+    iwrSetup,
+  } = useSystemStore(
     useShallow((state) => ({
       connected: state.connected,
       mockMode: state.mockMode,
       debugMode: state.debugMode,
       latestSimShots: state.latestSimShots,
+      simShotNotSent: state.simShotNotSent,
       serverClub: state.serverClub,
+      handed: state.handed,
+      handedSource: state.handedSource,
       iwrSetup: state.iwrSetup,
     }))
   );
@@ -106,6 +132,11 @@ function AppContent() {
   );
 
   const [currentView, setCurrentView] = useState<PanelView>('live');
+  // what the Live tab's left/right are measured from
+  const targetLine = useTargetLine(currentView === 'live');
+  const { setup, loadFailed: setupLoadFailed, act: setupAct } = useSetup();
+  // offered, never forced: the kiosk runs with a gap labelled until the user sets it
+  const setupOffered = needsSetup(setup) && currentView !== 'setup';
   const [selectedClub, setSelectedClub] = useState('driver');
   const [selectedTrainingImplement, setSelectedTrainingImplement] = useState('driver');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -113,8 +144,11 @@ function AppContent() {
   const [shutdownState, setShutdownState] = useState<ShutdownState>('confirm');
   // Open on every app load so the user confirms their club before the first
   // shot; dismissing keeps the default. The /display route returns early below,
-  // so this never appears in the passive TV view.
-  const [pickerOpen, setPickerOpen] = useState(true);
+  // so this never appears in the passive TV view. An extension may say the club was
+  // already chosen before this page loaded.
+  const [pickerOpen, setPickerOpen] = useState(() =>
+    uiExtensions.every((extension) => extension.clubPickerOnLoad?.() ?? true)
+  );
   const [profileDialog, setProfileDialog] = useState<{ mode: 'add' | 'rename'; target: Profile | null } | null>(null);
   const [profileDialogName, setProfileDialogName] = useState('');
   const [clearSessionOpen, setClearSessionOpen] = useState(false);
@@ -131,10 +165,16 @@ function AppContent() {
 
   const { isLaunchDaddyMode, isExploding, triggerExplosion } = useLaunchDaddy();
   const isDisplayRoute = typeof window !== 'undefined' && window.location.pathname.replace(/\/$/, '') === '/display';
+
+  useLayoutEffect(() => {
+    const shown = !isDisplayRoute && currentView === 'live';
+    uiExtensions.forEach((extension) => extension.onLiveViewShown?.(shown));
+    return () => uiExtensions.forEach((extension) => extension.onLiveViewShown?.(false));
+  }, [isDisplayRoute, currentView]);
   const isSwingSpeedMode = triggerStatus.mode === 'swing-speed';
   const activeImplementLabel = isSwingSpeedMode
     ? getTrainingImplementLabel(selectedTrainingImplement)
-    : getClubName(selectedClub);
+    : clubWithHand(getClubName(selectedClub), handed);
 
   useEffect(() => {
     return socketService.onSessionCleared(() => {
@@ -210,6 +250,12 @@ function AppContent() {
     setPickerOpen(false);
   };
 
+  // shown at once; the kiosk answers with the hand in force (a simulator's wins)
+  const handleSetHanded = (hand: Handed) => {
+    useSystemStore.getState().setHanded(hand, 'profile');
+    socketService.setHandedness(hand);
+  };
+
   const handleSleepScreen = async () => {
     setShowShutdown(false);
 
@@ -237,6 +283,8 @@ function AppContent() {
 
   const profileShots = filterShotsByProfile(shots, activeProfileId);
   const profileLatestShot = profileShots[profileShots.length - 1] ?? null;
+  // the Club and Flight tabs show the selected club's latest shot, never another club's
+  const clubShot = isSwingSpeedMode ? profileLatestShot : latestShotWithClub(profileShots, selectedClub);
   const profileIsNewShot = Boolean(
     isNewShot && latestShot && profileLatestShot && latestShot.timestamp === profileLatestShot.timestamp
   );
@@ -256,11 +304,17 @@ function AppContent() {
 
   const liveHeaderActions = (
     <>
+      {setupOffered ? (
+        <PanelAction variant="secondary" onClick={() => setCurrentView('setup')}>
+          {t('setup.offer')}
+        </PanelAction>
+      ) : null}
       {latestReplay ? (
         <PanelAction variant="secondary" onClick={() => openReplay(latestReplay)}>
           {t('replay.open')}
         </PanelAction>
       ) : null}
+      {uiExtensions.map((extension, index) => (extension.LiveActions ? <extension.LiveActions key={index} /> : null))}
       {changeClubAction}
     </>
   );
@@ -281,7 +335,16 @@ function AppContent() {
 
   return (
     <div className={`panel-app ${isLaunchDaddyMode ? 'app--launch-daddy' : ''} ${isExploding ? 'app--exploding' : ''}`}>
+      <NormalStartup setupOpen={currentView === 'setup'} onOpenSetup={() => { setPickerOpen(false); setCurrentView('setup'); }} />
       <LaunchDaddyOverlay />
+
+      {/* In the flow above the panels, so it never covers the camera feed. */}
+      <div className="session-status">
+        <ReadyLightBar />
+        {uiExtensions.map((extension, index) =>
+          extension.StatusControls ? <extension.StatusControls key={index} /> : null
+        )}
+      </div>
 
       {iwr6843Alert && (
         <div className="iwr-alert" role="alert">
@@ -332,11 +395,36 @@ function AppContent() {
                 onSelectMetric={setHeroMetricId}
                 isNewShot={profileIsNewShot}
                 headerAction={liveHeaderActions}
+                targetLine={targetLine}
+                setup={setup}
+                handed={handed}
+                resultVisible={
+                  activeReplay === null &&
+                  !showShutdown &&
+                  !pickerOpen &&
+                  !menuOpen &&
+                  profileDialog === null &&
+                  !clearSessionOpen &&
+                  !shotProcessingCoversResult(shotProcessingPhase)
+                }
               />
             </ShotProcessingArea>
             <OnboardMetrics result={profileLatestShot?.iwr6843_onboard} />
+            <SimNotSentNotice notSent={simShotNotSent} latestShotTimestamp={profileLatestShot?.timestamp ?? null} />
             {debugMode && <SimShotBadges latestSimShots={latestSimShots} />}
           </>
+        )}
+        {(currentView === 'club' || currentView === 'flight') && (
+          <MetricGroupPanel
+            view={currentView}
+            shot={clubShot}
+            club={isSwingSpeedMode ? undefined : selectedClub}
+            sessionShots={profileShots}
+            profileName={activeProfileName}
+            clubLabel={activeImplementLabel}
+            unitSystem={unitSystem}
+            headerAction={changeClubAction}
+          />
         )}
         {currentView === 'profiles' && (
           <ProfilesPanel
@@ -376,6 +464,18 @@ function AppContent() {
             captureSettings={captureSettings}
             captureSettingsError={captureSettingsError}
             onUpdateCaptureSettings={(settings) => socketService.setCameraCaptureSettings(settings)}
+            setup={setup}
+            handed={handed}
+          />
+        )}
+        {currentView === 'conditions' && <ConditionsPanel />}
+        {currentView === 'setup' && (
+          <SetupView
+            setup={setup}
+            loadFailed={setupLoadFailed}
+            act={setupAct}
+            handed={handed}
+            onDone={() => setCurrentView('live')}
           />
         )}
         {currentView === 'debug' && (
@@ -450,6 +550,7 @@ function AppContent() {
           onSelect={handlePickerSelect}
           onClose={() => setPickerOpen(false)}
           wide={isSwingSpeedMode}
+          hand={isSwingSpeedMode ? undefined : { handed, source: handedSource, onChange: handleSetHanded }}
         />
       ) : null}
 
@@ -460,6 +561,7 @@ function AppContent() {
         menuOpen={menuOpen}
         shotCount={profileShots.length}
         debugRecording={debugMode}
+        setupOffered={setupOffered}
         brand={isLaunchDaddyMode ? <LaunchDaddyBrand /> : undefined}
         onShutdown={() => {
           setShutdownState('confirm');

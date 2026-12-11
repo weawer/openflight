@@ -81,24 +81,15 @@ Add only the options for hardware installed on that Pi. For example:
 
 ```bash
 openflight_args=(
-    --debug  # Saves each shot's radar dump for replay; keep it on while testing (wait 7-9 s between shots).
+    # --debug  # Uncomment to enable debug logging.
     --startup-splash
     --ballistics
-    # --calculated-spin  # Replaces measured OPS spin with a kinematic estimate.
     --iwr6843
     --iwr6843-port /dev/serial/by-id/REPLACE_WITH_TI_SERIAL_ID
-    --iwr6843-tee-m 1.575
-    --iwr6843-net-m 4.064
-    --iwr6843-tilt-deg 5.5
-    --iwr6843-radar-height-m 0.229
     --iwr6843-ball-height-m 0.021
     --battery geekworm
 )
 ```
-
-`--calculated-spin` is intentionally commented out because it replaces OPS
-spin with an opt-in kinematic estimate whenever a measured launch angle is
-available. Enable it only when that behavior is desired.
 
 The geometry above is an example, not a default. Follow the
 [IWR6843 mounting guide](../iwr6843/mounting.md#measure-the-geometry) and enter the

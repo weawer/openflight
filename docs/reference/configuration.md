@@ -57,6 +57,22 @@ Created by the device-linking flow rather than by hand; see
 [cloud sync](../using/cloud-sync.md#linking-a-device) and the
 [wire contract](cloud-uploader-spec.md#6-config-configopenflightcloudjson-mode-0600).
 
+## `~/.config/openflight/setup.json`
+
+The unit's setup record, and the only way a setup reaches the kiosk: the ball box,
+the aim (the target line every horizontal angle is measured from), the resting
+ball's range, the net range and the scene (the lens height above the hitting
+surface). The setup screen writes it through the kiosk's `/api/setup/*` actions, and
+the kiosk applies each change between two shots, without a restart;
+[`--setup-file`](cli.md#unit-setup) names another file.
+
+Each section keeps its `source`, its uncertainty and the inputs it was confirmed
+against; one whose inputs no longer match is marked stale and not applied (see
+[what makes a step go stale](../how-it-works/setting-up.md#what-makes-a-step-go-stale)).
+A section never set leaves the kiosk's defaults: no box, the unit-boresight frame, no
+ball-range prior, the 4.6 m net labelled `default_not_measured`, and the rig file's
+lens height. A missing or unreadable file starts with nothing set.
+
 ## IWR6843 radar configs
 
 `config/iwr6843_l3dump_*.cfg` — TI RF configuration matching the flashed L3
@@ -90,8 +106,36 @@ Per-board complex array and range calibration. Selected with `--iwr6843-cal`.
 | `convention` | How the correction is applied to the array |
 
 The shipped file is a **validated starting point**, not a guarantee — per-board
-calibration may be required. Mount tilt and antenna height also live here and
-can be overridden with `--iwr6843-tilt-deg` and `--iwr6843-radar-height-m`.
+calibration may be required. Its `tilt_deg` and `radar_height_m` are not used:
+the swing server takes the radar's tilt and height from the enclosure's rig file
+(`--rig-geometry`).
+
+## `config/lenses.json`
+
+The lenses the unit can carry (stock 2.8 mm, 6 mm, 8 mm): focal length, aperture,
+field of view, provenance, and the exposure rungs each ladder mode allows. A lens's
+nominal focal length is the rig file's scaled by `focal_mm / 2.8`; a checkerboard
+calibration for its `lens_id` replaces it. The unit's choice and each lens's own
+modes, default mode and ladder are kept in `~/.config/openflight/camera-lens.json`.
+The kiosk's lens is chosen with [`--camera-lens-id`](cli.md#high-speed-camera-capture).
+
+## `config/swing_exposure.json`
+
+The kiosk's automatic swing exposure. It holds the blur budget (4 mm on approach,
+1 mm near impact), the measured club-edge speeds (13.6 and 3.3 m/s), each mode's
+blur ceiling (294 µs) and signal factor (640×400 is 2.00× 1280×800, measured), and
+the derivation of each. A stated ceiling that disagrees with its budget and speeds
+is refused. The sensor's shortest exposure is not written here: it is read from the
+camera at runtime and recorded in `~/.config/openflight/camera-sensor-limits.json`.
+See [automatic exposure](../camera/README.md#automatic-exposure).
+
+## `config/placement_box.json`
+
+The fixed box the [setup screen](../how-it-works/setting-up.md) draws: the placement window (`placement_window_m`,
+1.8–2.9 m forward of the lens), its half width, the tilt margins it is drawn with
+(uncalibrated 3°, calibrated 1°), the distance windows' pads, the net margin and
+the size window's reach past the window. A malformed file is refused, never
+defaulted.
 
 ## `config/alloy.alloy`
 

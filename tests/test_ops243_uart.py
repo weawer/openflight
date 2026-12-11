@@ -12,6 +12,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+import serial
 
 from openflight.ops243 import UART_BAUD_COMMANDS, OPS243Radar, is_uart_port
 
@@ -107,8 +108,9 @@ class TestUartPortDetection:
     def test_missing_radar_error_mentions_the_uart_option(self):
         radar = OPS243Radar()
         with patch.object(OPS243Radar, "find_radar_ports", return_value=[]):
-            with pytest.raises(ConnectionError) as exc:
-                radar.connect()
+            with patch.object(OPS243Radar, "find_gpio_uart_ports", return_value=[]):
+                with pytest.raises(ConnectionError) as exc:
+                    radar.connect()
         assert "ttyAMA0" in str(exc.value)
 
     def test_missing_radar_error_does_not_name_a_caller_specific_flag(self):
@@ -120,11 +122,137 @@ class TestUartPortDetection:
         """
         radar = OPS243Radar()
         with patch.object(OPS243Radar, "find_radar_ports", return_value=[]):
-            with pytest.raises(ConnectionError) as exc:
-                radar.connect()
+            with patch.object(OPS243Radar, "find_gpio_uart_ports", return_value=[]):
+                with pytest.raises(ConnectionError) as exc:
+                    radar.connect()
         message = str(exc.value)
         assert "--radar-port" not in message
         assert "--port" not in message
+
+
+class TestGpioUartFallback:
+    """No USB radar: probe the GPIO-header UART, used only when it answers ``?V``."""
+
+    @staticmethod
+    def _connect(radar, *, usb, uart, answering_port=None, opened=None, serial_factory=None):
+        """``radar.connect()`` over listed ports; returns its result and the two list mocks."""
+
+        def factory(*_args, **kw):
+            fake = FakeSerial(
+                kw["baudrate"],
+                answers_at=230400 if kw["port"] == answering_port else None,
+            )
+            fake.port = kw["port"]
+            opened.append(fake)
+            return fake
+
+        with (
+            patch.object(OPS243Radar, "find_radar_ports", return_value=usb) as usb_ports,
+            patch.object(OPS243Radar, "find_gpio_uart_ports", return_value=uart) as uart_ports,
+            patch("openflight.ops243.serial.Serial", side_effect=serial_factory or factory),
+            patch.object(OPS243Radar, "_drain_serial"),
+        ):
+            return radar.connect(), usb_ports, uart_ports
+
+    def test_usb_radar_is_used_without_probing_the_uart(self):
+        radar = OPS243Radar()
+        opened = []
+        connected, _usb, uart_ports = self._connect(
+            radar, usb=["/dev/ttyACM0"], uart=[], opened=opened
+        )
+
+        assert connected
+        uart_ports.assert_not_called()
+        assert radar.port == "/dev/ttyACM0"
+        assert [fake.port for fake in opened] == ["/dev/ttyACM0"]
+
+    def test_no_usb_radar_falls_back_to_a_uart_that_answers(self):
+        radar = OPS243Radar()
+        opened = []
+        connected, _usb, _uart = self._connect(
+            radar, usb=[], uart=["/dev/ttyAMA0"], answering_port="/dev/ttyAMA0", opened=opened
+        )
+
+        assert connected
+        assert radar.port == "/dev/ttyAMA0"
+        assert radar.baud == 230400
+        assert radar.serial is opened[-1] and radar.serial.is_open
+        assert len(opened) == 1
+
+    def test_a_silent_uart_is_skipped_for_the_next_candidate(self):
+        radar = OPS243Radar()
+        opened = []
+        uart = ["/dev/ttyAMA0", "/dev/serial0"]
+        connected, _usb, _uart = self._connect(
+            radar, usb=[], uart=uart, answering_port="/dev/serial0", opened=opened
+        )
+
+        assert connected
+        assert radar.port == "/dev/serial0"
+        assert all(not fake.is_open for fake in opened if fake.port == "/dev/ttyAMA0")
+
+    def test_no_radar_anywhere_fails_clearly_and_leaves_nothing_open(self):
+        radar = OPS243Radar()
+        opened = []
+        with pytest.raises(ConnectionError) as exc:
+            self._connect(radar, usb=[], uart=["/dev/ttyAMA0"], opened=opened)
+
+        message = str(exc.value)
+        assert "No OPS243 radar found on USB" in message
+        assert "/dev/ttyAMA0" in message
+        assert "--port" not in message
+        assert radar.port is None
+        assert radar.serial is None
+        assert opened and all(not fake.is_open for fake in opened)
+
+    def test_an_unopenable_uart_is_skipped(self):
+        radar = OPS243Radar()
+
+        def refuse(*_args, **_kw):
+            raise serial.SerialException("[Errno 13] Permission denied: '/dev/ttyAMA0'")
+
+        with pytest.raises(ConnectionError) as exc:
+            self._connect(radar, usb=[], uart=["/dev/ttyAMA0"], serial_factory=refuse)
+
+        assert "Permission denied" in str(exc.value)
+        assert radar.port is None
+
+    @pytest.mark.parametrize("port", ["/dev/ttyACM3", "/dev/ttyAMA0"])
+    def test_an_explicit_port_wins_over_detection(self, port):
+        radar = OPS243Radar(port=port)
+        connected, usb_ports, uart_ports = self._connect(
+            radar, usb=[], uart=[], answering_port=port, opened=[]
+        )
+
+        assert connected
+        usb_ports.assert_not_called()
+        uart_ports.assert_not_called()
+        assert radar.port == port
+
+
+@pytest.mark.parametrize(
+    ("candidates", "links", "cmdline", "found"),
+    [
+        (("ttyAMA0", "serial0", "missing"), {}, "", ["ttyAMA0", "serial0"]),  # existing, in order
+        (("ttyAMA0", "serial0"), {"serial0": "ttyAMA0"}, "", ["ttyAMA0"]),  # one device, once
+        (("serial0",), {"serial0": "ttyAMA10"}, "", []),  # the Pi 5 debug header
+        (("ttyAMA0",), {}, "console=ttyAMA0,115200 console=tty1 root=PARTUUID=1234", []),
+        (("ttyAMA0",), {"/dev/serial0": "ttyAMA0"}, "console=serial0,115200", []),  # alias
+    ],
+)
+def test_only_free_header_uarts_are_worth_a_probe(tmp_path, candidates, links, cmdline, found):
+    """Never a Pi 5 debug UART or a kernel console: writing ?V there is not a radar probe."""
+    for name in ("ttyAMA0", "serial0"):
+        (tmp_path / name).touch()
+    paths = {name: str(tmp_path / name) for name in ("ttyAMA0", "serial0", "ttyAMA10", "missing")}
+    real = {paths.get(link, link): paths[target] for link, target in links.items()}
+
+    with patch("openflight.ops243.os.path.realpath", side_effect=lambda p: real.get(p, p)):
+        result = OPS243Radar.find_gpio_uart_ports(
+            candidates=tuple(paths[name] for name in candidates), kernel_cmdline=cmdline
+        )
+
+    assert result == [paths[name] for name in found]
 
 
 class TestBaudNegotiation:
@@ -221,6 +349,7 @@ class TestBaudNegotiation:
                 assert radar.connect()
         assert len(opened) == 1, "negotiated baud on a USB port"
         assert radar.baud == OPS243Radar.DEFAULT_BAUD
+        assert radar.last_baud_negotiation is None
 
     def test_negotiate_baud_override_forces_it_off_for_uart(self):
         radar, opened, factory = _radar_with_fake_ports(answers_at=None, negotiate_baud=False)
@@ -420,3 +549,24 @@ class TestBaudPlumbing:
             check=False,
         )
         assert "--ops-baud" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("answers_at", "kwargs", "record"),
+    [
+        (230400, {}, (230400, 230400, None, 230400)),  # at target: no switch
+        (19200, {}, (19200, 230400, "I5", 19200)),  # a switch is recorded even when it fails
+        (19200, {"uart_baud": 250000}, (19200, 250000, None, 19200)),  # refused: no switch
+        (None, {}, (None, 230400, None, None)),  # recorded before raising
+    ],
+)
+def test_negotiation_records_what_it_did(answers_at, kwargs, record):
+    radar, _opened, factory = _radar_with_fake_ports(answers_at=answers_at, **kwargs)
+    with patch("openflight.ops243.serial.Serial", side_effect=factory):
+        if answers_at is None:
+            with pytest.raises(ConnectionError):
+                radar.negotiate_uart_baud()
+        else:
+            radar.negotiate_uart_baud()
+    keys = ("found_baud", "target_baud", "switch_command", "final_baud")
+    assert radar.last_baud_negotiation == dict(zip(keys, record))

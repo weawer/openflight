@@ -1,0 +1,31 @@
+{
+ "schema": "openflight.approved_rig_geometry.v1",
+ "note": "Rig files the tester may capture with, by the canonical parameter fingerprint (RigGeometry.snapshot()['sha256'], named rig_geometry_params_sha256 in the records), so re-saving a file with other whitespace or line endings does not change it. Add a new entry when a re-measured or calibrated rig file is approved; keep the old ones so earlier sessions still name an approved rig.",
+ "approved": [
+  {
+   "rig_geometry_params_sha256": "79870a2be3475a405260fa2ff8d00b8f5fe501632da634369fd4a800382cbaa1",
+   "file": "config/enclosure_v3_rig_geometry.json",
+   "description": "v3 enclosure as measured 2026-09-22; nominal focal_px pending checkerboard calibration"
+  },
+  {
+   "rig_geometry_params_sha256": "f2b05c97a21b4436e4621e8f88f17da02a1ee33b84ad05ab9ff24511ea2685ef",
+   "file": "config/enclosure_v3_rig_geometry.json",
+   "description": "v3 enclosure as measured 2026-09-22, with the IWR board rotation (+90 deg) reported 2026-09-29 (audit F11); nominal focal_px pending checkerboard calibration"
+  },
+  {
+   "rig_geometry_params_sha256": "ef96c8ee6ed04db3b1a26ad49199f755144c495090d7dc1d4ade0e2ec82eac18",
+   "file": "config/enclosure_v3_rig_geometry.json",
+   "description": "v3 enclosure with the IWR RX row re-measured at 44.4 mm above the surface (50.6 mm below the lens) from the receive column's ends and middle, 2026-09-30; board rotation 90 deg; nominal focal_px pending checkerboard calibration"
+  },
+  {
+   "rig_geometry_params_sha256": "78d58064f53c85b0b663bf79aa45ec0eb81666e5b96fcd0ff902fffd5d014e21",
+   "file": "config/enclosure_v3_rig_geometry.json",
+   "description": "the 2026-09-30 v3 parameters unchanged; the provenance text no longer names the person who measured it (2026-10-23)"
+  },
+  {
+   "rig_geometry_params_sha256": "7151cc5df4fbc94187c6303a6a267ddfabc8d53f6a3556ae1a3e0e6df16b43ec",
+   "file": "config/enclosure_v3_rig_geometry.json",
+   "description": "lens 93 mm above the ground (owner's tape, 2026-11-01) and the IWR RX row 22.3 mm behind the lens front (owner's tape, 2026-11-02); RX row 50.6 mm below the lens unchanged; nominal focal_px pending calibration install"
+  }
+ ]
+}

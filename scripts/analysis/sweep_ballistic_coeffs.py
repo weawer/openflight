@@ -1,5 +1,9 @@
 """Tune the six polynomial aerodynamic coefficients in
-:mod:`openflight.ballistics` against TrackMan-measured carry.
+:mod:`openflight.flight_sim` against TrackMan-measured carry.
+
+Superseded for calibration by ``fit_flight_model.py`` (E8a), which fits carry,
+apex, landing angle and hang time jointly and ships a versioned model. This
+carry-only sweep is kept for comparison.
 
 Parameters swept (Cd = a + b*Sp + c*Sp^2, Cl = d + e*Sp + f*Sp^2):
     CD_POLY = (a, b, c)
@@ -44,7 +48,7 @@ import math
 import statistics
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -57,9 +61,6 @@ if str(_REPO_ROOT / "src") not in sys.path:
 if str(_REPO_ROOT / "scripts" / "analysis") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts" / "analysis"))
 
-import openflight.ballistics as bl  # noqa: E402
-from openflight.ballistics import LaunchConditions, simulate  # noqa: E402
-
 # Reuse the TM CSV loader from the validation script so the data path is
 # identical between the two tools.
 from validate_ballistics import (  # noqa: E402
@@ -70,6 +71,8 @@ from validate_ballistics import (  # noqa: E402
     load_trackman,
 )
 
+import openflight.flight_sim as bl  # noqa: E402
+from openflight.flight_sim import LaunchConditions, simulate  # noqa: E402
 
 # Bounds for the search. Wide enough to span published Cd/Cl ranges for
 # dimpled golf balls in the post-drag-crisis regime; narrow enough that
@@ -121,22 +124,16 @@ def simulate_with_coeffs(
     shots: List[TMShot],
     coeffs: Coeffs,
 ) -> List[float]:
-    """Monkey-patch the ballistics module constants, run simulate() for
-    every shot, restore the originals on exit.
+    """Run simulate() for every shot with the active model's Cd/Cl swapped for coeffs.
 
-    Relies on ``ballistics._cd`` and ``ballistics._cl`` resolving
-    ``CD_POLY``/``CL_POLY`` at call time from the module's global namespace.
+    The spin decay and Sp clamp stay the active model's (ballistics.ACTIVE_AERO_MODEL).
     """
-    saved = (bl.CD_POLY, bl.CL_POLY)
-    bl.CD_POLY, bl.CL_POLY = tuple(coeffs[:3]), tuple(coeffs[3:])
-    try:
-        results = []
-        for s in shots:
-            traj = simulate(_build_conditions(s), air_density=TM_FLAT_AIR_DENSITY)
-            results.append(traj.carry_yards)
-        return results
-    finally:
-        bl.CD_POLY, bl.CL_POLY = saved
+    aero = replace(bl.ACTIVE_AERO_MODEL, cd_poly=tuple(coeffs[:3]), cl_poly=tuple(coeffs[3:]))
+    results = []
+    for s in shots:
+        traj = simulate(_build_conditions(s), air_density=TM_FLAT_AIR_DENSITY, aero=aero)
+        results.append(traj.carry_yards)
+    return results
 
 
 def make_loss(shots: List[TMShot], measured: np.ndarray):
