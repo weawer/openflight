@@ -22,7 +22,7 @@ from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import numpy as np
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
@@ -86,7 +86,7 @@ from .phone_orientation import (
 from .power import SUPPORTED_BATTERY_PROVIDERS, PowerMonitor, PowerStatus
 from .profiles import ProfileStore
 from .ready_light import ReadyLight, SensorStates
-from .rolling_buffer.monitor import get_optimal_spin_for_ball_speed
+from .rolling_buffer.monitor import get_optimal_spin_for_ball_speed, ops_pre_trigger_segments
 from .session_logger import get_session_logger, init_session_logger, log_session_error
 from .setup_record import SECTIONS as SETUP_SECTIONS, StartContext
 from .shot_stream import SSE_MIMETYPE, ShotStreamBroker, ShotStreamFull
@@ -112,6 +112,9 @@ from .strike_corroboration import (
 )
 from .swing_speed import SwingSpeedEvent
 from .timing import clone_stage_timing, measured_stage, set_legacy_provenance
+
+if TYPE_CHECKING:
+    from .iwr6843.monitor import SelfTriggerConfig
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -182,6 +185,8 @@ kld7_vertical = None
 kld7_horizontal = None
 
 iwr6843_runtime = None
+# The self-trigger's S! request on the running OPS monitor's trigger (start_monitor).
+_ops_request_observer = None
 iwr6843_runtime_config: dict = {"enabled": False}
 camera_capture_runtime = None
 camera_capture_config: dict = {"enabled": False}
@@ -2017,14 +2022,19 @@ def _set_ball_range(prior, side: float | None, provenance: dict | None = None) -
         locator.reconfigure(
             locator.box, locator.setup_ball, None, prior, outline_px=locator.outline_px
         )
-    if iwr6843_runtime is not None:
+    lateral = side if side is not None else _rig_tee_lateral_offset_m()
+    tee_overridden = _iwr_range_overridden("tee_range")
+    if iwr6843_runtime is not None and tee_overridden:
+        # --iwr6843-tee-m stands; the setup still places the ball sideways.
+        _set_iwr_calibration(lateral_tee_offset_m=lateral)
+    elif iwr6843_runtime is not None:
         iwr6843_runtime.range_prior = prior
         _set_iwr_calibration(
             tee_range_m=None,
             tee_range_uncertainty_m=0.0,
-            lateral_tee_offset_m=side if side is not None else _rig_tee_lateral_offset_m(),
+            lateral_tee_offset_m=lateral,
         )
-    if iwr6843_runtime_config.get("enabled"):
+    if iwr6843_runtime_config.get("enabled") and not tee_overridden:
         iwr6843_runtime_config["range_prior"] = prior.to_dict() if prior is not None else None
         iwr6843_runtime_config["tee_range_status"] = (
             "per_shot_with_camera_prior" if prior is not None else "per_shot_without_prior"
@@ -2032,6 +2042,31 @@ def _set_ball_range(prior, side: float | None, provenance: dict | None = None) -
     if camera_capture_config.get("enabled"):
         camera_capture_config["tee_side_offset_m"] = side
     provenance = provenance or {}
+    if tee_overridden:
+        logger.info("[SERVER] Ball range prior %s not used: --iwr6843-tee-m stands", prior)
+    else:
+        _record_setup_tee_range(prior, provenance)
+    setup_handoff_config["scene"] = {
+        **(setup_handoff_config.get("scene") or {}),
+        "tee_side_offset_m": side,
+        "tee_side_offset_source": (
+            prior.source if side is not None else "assumed_directly_downrange"
+        ),
+    }
+    logger.info("[SERVER] Ball range prior now %s, side offset %s", prior, side)
+
+
+def _iwr_range_overridden(key: str) -> bool:
+    """Whether the command line fixed ``tee_range`` or ``net_range`` for the
+    session (init_setup_handoff), so the setup record leaves it alone."""
+    return (setup_handoff_config.get(key) or {}).get("source") in _IWR_RANGE_OVERRIDE_FLAGS
+
+
+# What the session handoff records as the source of a command-line range.
+_IWR_RANGE_OVERRIDE_FLAGS = ("--iwr6843-tee-m", "--iwr6843-net-m")
+
+
+def _record_setup_tee_range(prior, provenance: dict) -> None:
     setup_handoff_config["tee_range"] = {
         "tee_slant_range_m": None,
         "status": "prior" if prior is not None else "pending",
@@ -2047,14 +2082,6 @@ def _set_ball_range(prior, side: float | None, provenance: dict | None = None) -
             else {}
         ),
     }
-    setup_handoff_config["scene"] = {
-        **(setup_handoff_config.get("scene") or {}),
-        "tee_side_offset_m": side,
-        "tee_side_offset_source": (
-            prior.source if side is not None else "assumed_directly_downrange"
-        ),
-    }
-    logger.info("[SERVER] Ball range prior now %s, side offset %s", prior, side)
 
 
 def apply_setup_net_range(net: dict | None) -> None:
@@ -2080,6 +2107,9 @@ def apply_setup_net_range(net: dict | None) -> None:
 
 
 def _set_net_range(handoff: dict) -> None:
+    if _iwr_range_overridden("net_range"):
+        logger.info("[SERVER] Net range %s not used: --iwr6843-net-m stands", handoff)
+        return
     if iwr6843_runtime is not None:
         iwr6843_runtime.net_range_m = handoff["net_range_m"]
     if iwr6843_runtime_config.get("enabled"):
@@ -2713,13 +2743,24 @@ def init_setup_handoff(args, enclosure) -> None:
     global setup_handoff_config  # pylint: disable=global-statement
     nominal = getattr(enclosure, "camera_mount_height_m", None)
     ball_height = float(args.iwr6843_ball_height_m)
+    tee_override_m = getattr(args, "iwr6843_tee_range_m", None)
+    net_override_m = getattr(args, "iwr6843_net_range_m", None)
     setup_handoff_config = {
-        "tee_range": {
-            "tee_slant_range_m": None,
-            "status": "pending",
-            "source": "pending",
-            "candidate_id": None,
-        },
+        "tee_range": (
+            {
+                "tee_slant_range_m": None,
+                "status": "pending",
+                "source": "pending",
+                "candidate_id": None,
+            }
+            if tee_override_m is None
+            else {
+                "tee_slant_range_m": tee_override_m,
+                "status": "configured",
+                "source": "--iwr6843-tee-m",
+                "candidate_id": None,
+            }
+        ),
         "scene": {
             "reference": "hitting_surface",
             "lens_height_used_m": nominal,
@@ -2744,10 +2785,10 @@ def init_setup_handoff(args, enclosure) -> None:
             },
         },
         "net_range": {
-            "net_range_m": DEFAULT_NET_RANGE_M,
-            "source": "default_not_measured",
+            "net_range_m": DEFAULT_NET_RANGE_M if net_override_m is None else net_override_m,
+            "source": "default_not_measured" if net_override_m is None else "--iwr6843-net-m",
             "range_space": "apparent",
-            "assumed": True,
+            "assumed": net_override_m is None,
         },
         "target_line": _no_target_line("not_set"),
         "lens": rig_geometry_config.get("lens"),
@@ -3478,6 +3519,141 @@ def _antenna_layout(radar_height_m: float, board_rotation_deg: float | None, til
     )
 
 
+def _iwr6843_antenna_range_m(face_range_m: float | None, array_depth_m: float) -> float | None:
+    """Antenna range of a tape reading from the enclosure face (None stays None):
+    the firmware, the capture windows and the shot geometry all work in range
+    from the antenna, which sits ``array_depth_m`` behind the face."""
+    from .iwr6843.calibration import antenna_range_m  # pylint: disable=import-outside-toplevel
+
+    return None if face_range_m is None else antenna_range_m(face_range_m, array_depth_m)
+
+
+def _iwr6843_calibration_path(args) -> str:
+    """--iwr6843-cal when given, else this board's measured calibration
+    (~/.config/openflight/iwr6843_calibration.json) when it exists, else the
+    shipped reference."""
+    from .iwr6843.calibration import (  # pylint: disable=import-outside-toplevel
+        resolve_calibration_path,
+    )
+
+    return str(resolve_calibration_path(args.iwr6843_cal))
+
+
+def _self_trigger_config(args, array_depth_m: float | None = None) -> "SelfTriggerConfig | None":
+    """--iwr6843-self-trigger turns the firmware trigger on; the rest only tunes it.
+
+    The board watches a bin it takes when configured, so the self-trigger needs
+    the tee as --iwr6843-tee-m: the setup record arrives too late for it.
+    Raises ValueError for tuning flags without the switch, so a partial
+    command line cannot silently change which trigger drives the shot.
+    """
+    from .iwr6843.monitor import (  # pylint: disable=import-outside-toplevel
+        self_trigger_from_flags,
+    )
+
+    if args.iwr6843_self_trigger and args.iwr6843_tee_m is None:
+        raise ValueError(
+            "--iwr6843-self-trigger needs --iwr6843-tee-m: the board takes the bin it "
+            "watches when it is configured, before the setup record gives the tee"
+        )
+    return self_trigger_from_flags(
+        enabled=args.iwr6843_self_trigger,
+        tee_from_front_m=args.iwr6843_tee_m,
+        config_path=args.iwr6843_config,
+        bin_index=args.iwr6843_self_trigger_bin,
+        offset_m=args.iwr6843_self_trigger_offset_m,
+        snr=args.iwr6843_self_trigger_snr,
+        flag="--iwr6843-self-trigger",
+        array_depth_m=array_depth_m,
+    )
+
+
+# The sound-gate capture's profile. The self-trigger's is the one its bin,
+# offsets and result wait were measured on (iwr6843.monitor.DEFAULT_IWR6843_CONFIG).
+_GPIO_IWR6843_CONFIG = "config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg"
+
+
+def _iwr6843_config_path(args) -> str:
+    """--iwr6843-config when given, else the profile for the trigger in use."""
+    from .iwr6843.monitor import DEFAULT_IWR6843_CONFIG  # pylint: disable=import-outside-toplevel
+
+    if args.iwr6843_config is not None:
+        return args.iwr6843_config
+    return DEFAULT_IWR6843_CONFIG if args.iwr6843_self_trigger else _GPIO_IWR6843_CONFIG
+
+
+def _ops_pre_trigger_segments(args) -> int:
+    """Explicit --sound-pre-trigger wins; otherwise the trigger source decides."""
+    return ops_pre_trigger_segments(args.sound_pre_trigger, self_trigger=args.iwr6843_self_trigger)
+
+
+def _ops_trigger_kwargs(args) -> dict:
+    """The OPS trigger's settings: its pre-trigger, and what fires it (for its logs)."""
+    return {
+        "pre_trigger_segments": _ops_pre_trigger_segments(args),
+        "source": "iwr6843" if args.iwr6843_self_trigger else "sound",
+    }
+
+
+def _iwr6843_save_dumps(args) -> bool:
+    """Whether every shot's raw TI dump is saved. --iwr6843-save-dumps decides
+    when given. Unset, the GPIO-edge capture saves them (offline timing and
+    replay need them); the self-trigger does not, since its shot is the board's
+    own result. --debug and cloud raw uploads always need them on disk."""
+    explicit = args.iwr6843_save_dumps
+    default = not args.iwr6843_self_trigger
+    return bool(
+        (default if explicit is None else explicit) or args.debug or _cloud_raw_uploads_enabled()
+    )
+
+
+def _check_iwr6843_overrides(parser, args) -> None:
+    """Refuse IWR overrides that cannot work, and resolve what they leave unset:
+    ``args.iwr6843_config`` (the profile for the trigger), the tee and net
+    overrides as antenna range in ``args.iwr6843_tee_range_m`` and
+    ``args.iwr6843_net_range_m`` (None: the setup record decides), and the
+    self-trigger as ``args.iwr6843_self_trigger_config``."""
+    from .iwr6843.calibration import (  # pylint: disable=import-outside-toplevel
+        MIN_TEE_RANGE_M,
+        resolve_array_depth_m,
+    )
+
+    for flag, value in (
+        ("--iwr6843-tee-m", args.iwr6843_tee_m),
+        ("--iwr6843-net-m", args.iwr6843_net_m),
+        ("--iwr6843-array-depth-m", args.iwr6843_array_depth_m),
+        ("--iwr6843-self-trigger", args.iwr6843_self_trigger or None),
+    ):
+        if value is not None and not args.iwr6843:
+            parser.error(f"{flag} requires --iwr6843")
+    args.iwr6843_tee_range_m = args.iwr6843_net_range_m = None
+    args.iwr6843_self_trigger_config = None
+    args.iwr6843_config = _iwr6843_config_path(args)
+    if not args.iwr6843:
+        return
+    # "not >=" also refuses NaN.
+    if args.iwr6843_tee_m is not None and not args.iwr6843_tee_m >= MIN_TEE_RANGE_M:
+        parser.error(
+            f"--iwr6843-tee-m must be at least {MIN_TEE_RANGE_M:g} m, got {args.iwr6843_tee_m}"
+        )
+    if args.iwr6843_net_m is not None and not args.iwr6843_net_m > 0.0:
+        parser.error(f"--iwr6843-net-m must be positive, got {args.iwr6843_net_m}")
+    try:
+        array_depth_m, _source = resolve_array_depth_m(
+            args.iwr6843_array_depth_m, _iwr6843_calibration_path(args)
+        )
+    except ValueError as error:
+        parser.error(f"--iwr6843-array-depth-m or the calibration's array_depth_m: {error}")
+    args.iwr6843_tee_range_m = _iwr6843_antenna_range_m(args.iwr6843_tee_m, array_depth_m)
+    args.iwr6843_net_range_m = _iwr6843_antenna_range_m(args.iwr6843_net_m, array_depth_m)
+    try:
+        args.iwr6843_self_trigger_config = _self_trigger_config(args, array_depth_m)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.iwr6843_self_trigger and args.trigger != "sound":
+        parser.error("--iwr6843-self-trigger drives the OPS with S!; use --trigger sound")
+
+
 def _resolve_iwr_mount_tilt(
     calibration_tilt_deg: float,
     *,
@@ -3520,11 +3696,17 @@ def init_iwr6843(
     save_dumps: bool = False,
     lateral_tee_offset_m: float = 0.0,
     board_rotation_deg: float | None = None,
+    self_trigger: "SelfTriggerConfig | None" = None,
 ) -> bool:
-    """Initialize GPIO-triggered TI capture and the LCMF launch estimator.
+    """Initialize TI capture and the LCMF launch estimator.
 
     An enclosure installation supplies ``rig_tilt_deg`` and the phase-centre height.
     Direct callers without a rig use explicit, saved phone, or board-calibration tilt.
+
+    Without ``self_trigger`` the shared sound-gate edge on ``trigger_pin`` freezes
+    the ring. With it the board's club track does, and ``start_monitor`` has the
+    OPS reader send S!; the board then gets this calibration and the capture
+    windows go on ``tee_range_m``, which the self-trigger needs.
     """
     global iwr6843_runtime, iwr6843_runtime_config  # pylint: disable=global-statement
     for name, value in (
@@ -3536,8 +3718,11 @@ def init_iwr6843(
             raise ValueError(f"init_iwr6843 needs a finite {name}, got {value!r}")
     if rig_tilt_deg is not None and radar_height_m is None:
         raise ValueError("init_iwr6843 needs the rig's radar_height_m")
+    if self_trigger is not None and tee_range_m is None:
+        raise ValueError("the IWR6843 self-trigger needs the tee range")
     try:
         from .iwr6843 import Calibration, lcmf
+        from .iwr6843.board_calibration import BoardCalibration
         from .iwr6843.monitor import IWR6843CaptureMonitor, tx_order_from_config
         from .iwr6843.runtime import IWR6843Runtime
 
@@ -3587,6 +3772,16 @@ def init_iwr6843(
         capture_factory = (
             kiosk_extensions.first("iwr_capture_monitor_factory") or IWR6843CaptureMonitor
         )
+        self_trigger_kwargs = (
+            {}
+            if self_trigger is None
+            else {
+                "self_trigger": self_trigger,
+                "tee_range_m": tee_range_m,
+                # The board's club and ball tracks run on this calibration.
+                "board_calibration": BoardCalibration.from_calibration(calibration),
+            }
+        )
         capture_monitor = capture_factory(
             config_path=config_path,
             output_dir=output_dir,
@@ -3598,7 +3793,13 @@ def init_iwr6843(
                 if camera_capture_runtime is not None
                 else None
             ),
+            **self_trigger_kwargs,
         )
+        if self_trigger is not None:
+            logger.warning(
+                "[IWR6843] Self-trigger drives the OPS with S!. Disconnect the "
+                "SEN-14262 GATE from OPS HOST_INT, or both will trigger it."
+            )
         # OPS initialization can pulse the shared sound gate. Configure TI now,
         # but do not accept edges until the OPS trigger path is fully running.
         capture_monitor.start(armed=False)
@@ -3642,6 +3843,7 @@ def init_iwr6843(
             "enabled": True,
             "estimator": lcmf.NAME,
             "antenna_layout": calibration.antennas.as_dict(),
+            "self_trigger": self_trigger.command if self_trigger is not None else None,
             "tee_range_status": (
                 "configured"
                 if tee_range_m is not None
@@ -9167,6 +9369,7 @@ def start_monitor(
             long, so shots go provisional then final (0 disables)
     """
     global monitor, mock_mode, mock_swing_speed_mode, debug_mode, radar_config
+    global _ops_request_observer  # pylint: disable=global-statement
 
     if trigger_type == "hardware" and sample_rate_ksps != 30:
         raise ValueError("Hardware trigger mode requires a 30 ksps sample rate")
@@ -9337,7 +9540,17 @@ def start_monitor(
             processing_callback=on_shot_processing,
         )
         if iwr6843_runtime is not None:
-            iwr6843_runtime.capture_monitor.arm()
+            capture_monitor = iwr6843_runtime.capture_monitor
+            if getattr(capture_monitor, "watch_self_trigger", False):
+                # Arm only once the OPS reader can take S!, so the first fire is caught.
+                from .iwr6843.monitor import (  # pylint: disable=import-outside-toplevel
+                    request_ops_capture_on_self_trigger,
+                )
+
+                _ops_request_observer = request_ops_capture_on_self_trigger(
+                    capture_monitor, monitor.trigger
+                )
+            capture_monitor.arm()
             _attach_gate_edge_listener()
             iwr6843_runtime.capture_monitor.add_trigger_observer(_ready_light_edge)
     else:
@@ -9361,6 +9574,15 @@ def _attach_gate_edge_listener() -> None:
     iwr_monitor = getattr(iwr6843_runtime, "capture_monitor", None)
     if listener is not None and iwr_monitor is not None:
         iwr_monitor.add_trigger_observer(listener)
+
+
+def _detach_ops_request_observer() -> None:
+    """Drop the self-trigger's S! request for an OPS monitor that is stopping."""
+    global _ops_request_observer  # pylint: disable=global-statement
+    observer, _ops_request_observer = _ops_request_observer, None
+    iwr_monitor = getattr(iwr6843_runtime, "capture_monitor", None)
+    if observer is not None and iwr_monitor is not None:
+        iwr_monitor.remove_trigger_observer(observer)
 
 
 def _detach_gate_edge_listener() -> None:
@@ -9468,6 +9690,7 @@ def stop_monitor():
 
     if monitor:
         _detach_gate_edge_listener()
+        _detach_ops_request_observer()
         monitor.stop()
         monitor.disconnect()
         monitor = None
@@ -9890,6 +10113,10 @@ def build_parser():
     """The kiosk's command line, with every registered extension's flags."""
     import argparse  # pylint: disable=import-outside-toplevel
 
+    # Lazy: the iwr6843 package pulls in the estimator stack.
+    from .iwr6843.calibration import MIN_TEE_RANGE_M  # pylint: disable=import-outside-toplevel
+    from .iwr6843.monitor import DEFAULT_IWR6843_CONFIG  # pylint: disable=import-outside-toplevel
+
     parser = argparse.ArgumentParser(description="OpenFlight UI Server")
     parser.add_argument("--port", "-p", help="Serial port for radar")
     parser.add_argument(
@@ -10161,10 +10388,11 @@ def build_parser():
     parser.add_argument(
         "--sound-pre-trigger",
         type=int,
-        default=16,
+        default=None,
         help=(
             "Pre-trigger segments S#n, 0-32 "
-            "(default: 16 = 50/50 split, each segment ~4.27ms at 30ksps)"
+            "(default: 16 = 50/50 split, also with --iwr6843-self-trigger; "
+            "each segment ~4.27ms at 30ksps)"
         ),
     )
     parser.add_argument(
@@ -10227,19 +10455,81 @@ def build_parser():
     )
     parser.add_argument(
         "--iwr6843-config",
-        default="config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg",
-        help="TI RF config matching the flashed L3 firmware",
+        default=None,
+        help=(
+            f"TI RF config matching the flashed L3 firmware (default: {_GPIO_IWR6843_CONFIG}; "
+            "with --iwr6843-self-trigger the profile its trigger was tuned on, "
+            f"{DEFAULT_IWR6843_CONFIG})"
+        ),
     )
     parser.add_argument(
         "--iwr6843-cal",
-        default="config/iwr6843_calibration_reference.json",
-        help="TI complex array/range calibration JSON",
+        default=None,
+        help="TI complex array/range calibration JSON (default: this board's measured "
+        "~/.config/openflight/iwr6843_calibration.json when it exists, else "
+        "config/iwr6843_calibration_reference.json)",
     )
     parser.add_argument(
         "--iwr6843-trigger-pin",
         type=int,
         default=17,
         help="BCM GPIO receiving the shared sound-trigger edge (default: 17)",
+    )
+    parser.add_argument(
+        "--iwr6843-self-trigger",
+        action="store_true",
+        help="Freeze the IWR ring when the firmware club track is predicted to cross "
+        "the tee's range and send S! to the OPS, instead of the sound-gate edge. The "
+        "bin it watches comes from --iwr6843-tee-m, which it requires",
+    )
+    parser.add_argument(
+        "--iwr6843-self-trigger-bin",
+        type=int,
+        default=None,
+        help="Global range-FFT bin the trigger watches, inside the cfg's first capture "
+        "window (default: two bins short of the ball, from --iwr6843-tee-m, moved by "
+        "--iwr6843-self-trigger-offset-m). Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-self-trigger-offset-m",
+        type=float,
+        default=None,
+        help="Move the default trigger bin this far downrange, in whole bins; negative "
+        "moves it toward the radar (default: 0.2, so a swing's line must carry past the "
+        "ball, which backswings and waggles do not). Not with "
+        "--iwr6843-self-trigger-bin. Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-self-trigger-snr",
+        type=float,
+        default=None,
+        help="Club target threshold as a multiple of the firmware's running "
+        "noise floor, at least 1 (default: 1). Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-tee-m",
+        type=float,
+        default=None,
+        help="Override the setup record's tee: distance in metres from the enclosure "
+        "front to the centre of the ball (horizontal is fine: the ball's height barely "
+        "changes it). The array's depth behind the front is added internally "
+        f"(minimum: {MIN_TEE_RANGE_M:g}). Required by --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-net-m",
+        type=float,
+        default=None,
+        help="Override the setup record's net: distance in metres from the enclosure "
+        "front to the net or screen; the array's depth behind the front is added "
+        "internally",
+    )
+    parser.add_argument(
+        "--iwr6843-array-depth-m",
+        type=float,
+        default=None,
+        help="Depth in metres of the IWR6843 antenna array behind the enclosure front, "
+        "added to --iwr6843-tee-m and --iwr6843-net-m (default: this board's calibration "
+        "array_depth_m, else 0.027, the openflight-enclosure#12 radar front's CAD)",
     )
     _add_camera_unit_arguments(parser)
     _add_setup_arguments(parser)
@@ -10279,11 +10569,13 @@ def build_parser():
     parser.add_argument(
         "--iwr6843-save-dumps",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=None,
         help=(
-            "Save every shot's raw TI .l3dump (default: on; offline timing and replay "
-            "need it). --no-iwr6843-save-dumps keeps them in memory only, unless --debug "
-            "or cloud raw uploads (openflight-cloud raw on) need them on disk"
+            "Save every shot's raw TI .l3dump (default: on with the sound-gate edge, "
+            "where offline timing and replay need it; off with --iwr6843-self-trigger, "
+            "whose shot is the board's own result). --no-iwr6843-save-dumps keeps them in "
+            "memory only, unless --debug or cloud raw uploads (openflight-cloud raw on) "
+            "need them on disk"
         ),
     )
     parser.add_argument(
@@ -10454,6 +10746,7 @@ def main():
         parser.error("--iwr6843 cannot be used with --mock")
     if args.camera_capture and args.mock:
         parser.error("--camera-capture cannot be used with --mock")
+    _check_iwr6843_overrides(parser, args)
     if args.iwr6843 and args.rig_geometry is None:
         parser.error(
             "--iwr6843 requires --rig-geometry: the radar's height, tilt and offset come "
@@ -10622,7 +10915,7 @@ def main():
     # Start the monitor. Keep sound-only settings out of the other strategies.
     if args.trigger == "sound":
         trigger_kwargs = {
-            "pre_trigger_segments": args.sound_pre_trigger,
+            **_ops_trigger_kwargs(args),
             "sync_current_capture": args.camera_capture or args.iwr6843,
         }
     elif args.trigger == "hardware":
@@ -10700,15 +10993,20 @@ def main():
             )
             / "iwr6843"
         )
-        iwr_save_dumps = bool(args.iwr6843_save_dumps or args.debug or _cloud_raw_uploads_enabled())
+        iwr_save_dumps = _iwr6843_save_dumps(args)
         if init_iwr6843(
             port=args.iwr6843_port,
             config_path=args.iwr6843_config,
-            calibration_path=args.iwr6843_cal,
+            calibration_path=_iwr6843_calibration_path(args),
             output_dir=iwr_output_dir,
             trigger_pin=args.iwr6843_trigger_pin,
-            tee_range_m=None,
-            net_range_m=DEFAULT_NET_RANGE_M,
+            # Unset, the setup record gives both per session.
+            tee_range_m=args.iwr6843_tee_range_m,
+            net_range_m=(
+                DEFAULT_NET_RANGE_M
+                if args.iwr6843_net_range_m is None
+                else args.iwr6843_net_range_m
+            ),
             tx_order=args.iwr6843_tx_order,
             capture_timeout_s=args.iwr6843_capture_timeout,
             rig_tilt_deg=enclosure.iwr_tilt_deg,
@@ -10720,6 +11018,7 @@ def main():
             # the rig's camera axis, else downrange, until the setup's side offset applies
             lateral_tee_offset_m=_rig_tee_lateral_offset_m(),
             board_rotation_deg=enclosure.iwr_board_rotation_deg,
+            self_trigger=args.iwr6843_self_trigger_config,
         ):
             print(
                 "IWR6843 enabled (LCMF launch angle, "

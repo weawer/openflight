@@ -6073,6 +6073,7 @@ class TestNativeHardwareTriggerPlumbing:
         assert captured["trigger_type"] == "sound"
         assert captured["trigger_kwargs"] == {
             "pre_trigger_segments": 18,
+            "source": "sound",
             "sync_current_capture": False,
         }
 
@@ -6686,6 +6687,7 @@ class TestHardwareTriggerPlumbing:
         assert captured["trigger_type"] == "sound"
         assert captured["trigger_kwargs"] == {
             "pre_trigger_segments": 18,
+            "source": "sound",
             "sync_current_capture": False,
         }
 
@@ -6778,3 +6780,482 @@ class TestHardwareTriggerPlumbing:
                 trigger_type="hardware",
                 sample_rate_ksps=25,
             )
+
+
+def _self_trigger_args(**overrides):
+    values = {
+        "iwr6843_self_trigger": False,
+        "iwr6843_self_trigger_bin": None,
+        "iwr6843_self_trigger_snr": None,
+        "iwr6843_self_trigger_offset_m": None,
+        "iwr6843_tee_m": 1.575,
+        "iwr6843_config": "config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg",
+        "iwr6843_save_dumps": None,
+        "debug": False,
+        "sound_pre_trigger": None,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def _run_main(monkeypatch, tmp_path, *argv):
+    return TestIwrTeeRangeConfiguration._run_main_until_iwr_init(  # pylint: disable=protected-access
+        monkeypatch, tmp_path, list(argv)
+    )
+
+
+class TestSelfTriggerCli:
+    """--iwr6843-self-trigger is the one switch; the rest only tune it."""
+
+    def test_off_by_default(self):
+        assert server_module._self_trigger_config(_self_trigger_args()) is None
+
+    @pytest.mark.parametrize(
+        ("flag", "value"),
+        [
+            ("iwr6843_self_trigger_bin", 14),
+            ("iwr6843_self_trigger_snr", 4.0),
+            ("iwr6843_self_trigger_offset_m", 0.1),
+        ],
+    )
+    def test_tuning_without_the_switch_is_refused(self, flag, value):
+        with pytest.raises(ValueError, match="requires --iwr6843-self-trigger"):
+            server_module._self_trigger_config(_self_trigger_args(**{flag: value}))
+
+    def test_the_switch_needs_the_tee_on_the_command_line(self):
+        """The board takes its bin when configured; the setup record comes later."""
+        with pytest.raises(ValueError, match="needs --iwr6843-tee-m"):
+            server_module._self_trigger_config(
+                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=None)
+            )
+
+    def test_switch_alone_watches_past_the_ball_at_snr_1(self):
+        """A tee measured 1.575 m from the enclosure face is 1.602 m from the
+        antenna array (27 mm behind the face): bin 34. The trigger's bin is two
+        short of it, moved 0.2 m (4 bins) downrange by default: 36."""
+        config = server_module._self_trigger_config(_self_trigger_args(iwr6843_self_trigger=True))
+
+        assert (config.tee_bin, config.snr) == (36, 1.0)
+        assert config.command == "triggerCfg 36 1.0 1"
+
+    @pytest.mark.parametrize(
+        ("tee_m", "expected_bin"),
+        [(1.575, 36), (1.524, 35), (1.500, 35), (2.200, 50)],
+    )
+    def test_default_bin_follows_the_tee_distance_from_the_enclosure_face(
+        self, tee_m, expected_bin
+    ):
+        config = server_module._self_trigger_config(
+            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=tee_m)
+        )
+
+        assert config.tee_bin == expected_bin
+
+    @pytest.mark.parametrize(
+        ("offset_m", "expected_bin"), [(0.0, 32), (0.1, 34), (0.2, 36), (-0.1, 30)]
+    )
+    def test_offset_moves_the_default_bin_by_whole_bins(self, offset_m, expected_bin):
+        config = server_module._self_trigger_config(
+            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_offset_m=offset_m)
+        )
+
+        assert config.tee_bin == expected_bin
+
+    def test_offset_and_an_explicit_bin_are_refused_together(self):
+        with pytest.raises(
+            ValueError, match="--iwr6843-self-trigger-offset-m.*--iwr6843-self-trigger-bin"
+        ):
+            server_module._self_trigger_config(
+                _self_trigger_args(
+                    iwr6843_self_trigger=True,
+                    iwr6843_self_trigger_bin=34,
+                    iwr6843_self_trigger_offset_m=0.2,
+                )
+            )
+
+    def test_an_explicit_bin_drops_the_default_offset(self):
+        config = server_module._self_trigger_config(
+            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_bin=34)
+        )
+
+        assert config.tee_bin == 34
+
+    @pytest.mark.parametrize("offset_m", [float("nan"), float("inf"), 1.01, -1.01])
+    def test_nonfinite_or_huge_offset_is_refused(self, offset_m):
+        with pytest.raises(ValueError, match="offset"):
+            server_module._self_trigger_config(
+                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_offset_m=offset_m)
+            )
+
+    def test_offset_past_the_capture_window_is_refused(self):
+        with pytest.raises(ValueError, match="outside the first capture window"):
+            server_module._self_trigger_config(
+                _self_trigger_args(
+                    iwr6843_self_trigger=True, iwr6843_tee_m=1.5, iwr6843_self_trigger_offset_m=-1.0
+                )
+            )
+
+    def test_the_self_trigger_bin_follows_the_array_depth(self):
+        """1.55 m tape: 27 mm deep the ball is bin 34, 16 mm deep (v1 front) bin 33."""
+        args = _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=1.55)
+        default = server_module._self_trigger_config(args)
+        v1 = server_module._self_trigger_config(args, array_depth_m=0.016)
+
+        assert default.tee_bin - v1.tee_bin == 1
+
+    def test_bin_outside_the_capture_window_is_refused(self):
+        with pytest.raises(ValueError, match="outside the first capture window"):
+            server_module._self_trigger_config(
+                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_bin=9)
+            )
+
+    def test_explicit_tuning_wins(self):
+        config = server_module._self_trigger_config(
+            _self_trigger_args(
+                iwr6843_self_trigger=True,
+                iwr6843_self_trigger_bin=30,
+                iwr6843_self_trigger_snr=4.5,
+            )
+        )
+
+        assert (config.tee_bin, config.snr) == (30, 4.5)
+
+    def test_snr_under_the_floor_is_refused(self):
+        with pytest.raises(ValueError, match="snr must be >= 1"):
+            server_module._self_trigger_config(
+                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_self_trigger_snr=0.5)
+            )
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            ({}, 16),
+            ({"iwr6843_self_trigger": True}, 16),
+            ({"iwr6843_self_trigger": True, "sound_pre_trigger": 10}, 10),
+            ({"sound_pre_trigger": 20}, 20),
+        ],
+    )
+    def test_ops_pre_trigger_follows_the_trigger_source(self, overrides, expected):
+        assert server_module._ops_pre_trigger_segments(_self_trigger_args(**overrides)) == expected
+
+    @pytest.mark.parametrize(
+        ("overrides", "source"),
+        [({}, "sound"), ({"iwr6843_self_trigger": True}, "iwr6843")],
+    )
+    def test_ops_trigger_kwargs_name_the_trigger_source(self, overrides, source):
+        """The OPS logs name what fired it: the sound gate or the IWR self-trigger."""
+        kwargs = server_module._ops_trigger_kwargs(_self_trigger_args(**overrides))
+        assert kwargs == {
+            "pre_trigger_segments": server_module._ops_pre_trigger_segments(
+                _self_trigger_args(**overrides)
+            ),
+            "source": source,
+        }
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            ({}, True),  # the sound gate: offline timing and replay need the dump
+            ({"iwr6843_self_trigger": True}, False),  # the board's result is the shot
+            ({"iwr6843_self_trigger": True, "iwr6843_save_dumps": True}, True),
+            ({"iwr6843_save_dumps": False}, False),
+            ({"iwr6843_self_trigger": True, "debug": True}, True),
+            ({"iwr6843_save_dumps": False, "debug": True}, True),
+        ],
+    )
+    def test_save_dumps_defaults_by_trigger_and_the_flag_wins(
+        self, monkeypatch, overrides, expected
+    ):
+        monkeypatch.setattr(server_module, "_cloud_raw_uploads_enabled", lambda: False)
+        assert server_module._iwr6843_save_dumps(_self_trigger_args(**overrides)) is expected
+
+    def test_cloud_raw_uploads_keep_the_self_triggers_dumps(self, monkeypatch):
+        monkeypatch.setattr(server_module, "_cloud_raw_uploads_enabled", lambda: True)
+        args = _self_trigger_args(iwr6843_self_trigger=True, iwr6843_save_dumps=False)
+        assert server_module._iwr6843_save_dumps(args) is True
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            ({"iwr6843_config": None}, "config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg"),
+            (
+                {"iwr6843_config": None, "iwr6843_self_trigger": True},
+                "config/iwr6843_l3dump_wide_24f2ms_53bin_iq16_window_hann.cfg",
+            ),
+            ({"iwr6843_config": "x.cfg", "iwr6843_self_trigger": True}, "x.cfg"),
+        ],
+    )
+    def test_the_profile_follows_the_trigger_unless_given(self, overrides, expected):
+        assert server_module._iwr6843_config_path(_self_trigger_args(**overrides)) == expected
+
+
+class TestSelfTriggerStartup:
+    """The kiosk's command line reaches init_iwr6843 and the session handoff."""
+
+    def test_the_self_trigger_reaches_init_with_the_tee_as_antenna_range(
+        self, monkeypatch, tmp_path
+    ):
+        from openflight.iwr6843.calibration import ARRAY_DEPTH_M
+        from openflight.iwr6843.monitor import DEFAULT_IWR6843_CONFIG
+
+        received = _run_main(
+            monkeypatch, tmp_path, "--iwr6843-self-trigger", "--iwr6843-tee-m", "1.575"
+        )
+
+        assert received["self_trigger"].command == "triggerCfg 36 1.0 1"
+        assert received["tee_range_m"] == pytest.approx(1.575 + ARRAY_DEPTH_M)
+        assert received["config_path"] == DEFAULT_IWR6843_CONFIG
+        assert received["save_dumps"] is False
+
+    def test_the_offset_flag_reaches_the_trigger(self, monkeypatch, tmp_path):
+        received = _run_main(
+            monkeypatch,
+            tmp_path,
+            "--iwr6843-self-trigger",
+            "--iwr6843-tee-m",
+            "1.575",
+            "--iwr6843-self-trigger-offset-m",
+            "0.1",
+        )
+
+        assert received["self_trigger"].tee_bin == 34
+
+    def test_the_array_depth_flag_moves_the_bin_and_the_tee(self, monkeypatch, tmp_path):
+        base = ("--iwr6843-self-trigger", "--iwr6843-tee-m", "1.55")
+        default = _run_main(monkeypatch, tmp_path, *base)
+        v1 = _run_main(monkeypatch, tmp_path, *base, "--iwr6843-array-depth-m", "0.016")
+
+        assert default["self_trigger"].tee_bin - v1["self_trigger"].tee_bin == 1
+        assert v1["tee_range_m"] == pytest.approx(1.55 + 0.016)
+
+    def test_the_depth_comes_from_this_boards_calibration(self, monkeypatch, tmp_path):
+        reference = json.loads(
+            Path("config/iwr6843_calibration_reference.json").read_text(encoding="utf-8")
+        )
+        cal = tmp_path / "iwr6843_calibration.json"
+        cal.write_text(json.dumps({**reference, "array_depth_m": 0.016}), encoding="utf-8")
+
+        received = _run_main(
+            monkeypatch, tmp_path, "--iwr6843-cal", str(cal), "--iwr6843-tee-m", "1.55"
+        )
+
+        assert received["calibration_path"] == str(cal)
+        assert received["tee_range_m"] == pytest.approx(1.55 + 0.016)
+
+    def test_without_overrides_the_setup_record_decides(self, monkeypatch, tmp_path):
+        received = _run_main(monkeypatch, tmp_path)
+
+        assert received["self_trigger"] is None
+        assert received["tee_range_m"] is None
+        assert received["net_range_m"] == server_module.DEFAULT_NET_RANGE_M
+        assert server_module.setup_handoff_config["tee_range"]["source"] == "pending"
+        assert server_module.setup_handoff_config["net_range"]["assumed"] is True
+
+    def test_overrides_are_recorded_in_the_session_handoff(self, monkeypatch, tmp_path):
+        from openflight.iwr6843.calibration import ARRAY_DEPTH_M
+
+        received = _run_main(
+            monkeypatch, tmp_path, "--iwr6843-tee-m", "1.6", "--iwr6843-net-m", "4.0"
+        )
+
+        assert received["net_range_m"] == pytest.approx(4.0 + ARRAY_DEPTH_M)
+        handoff = server_module.setup_handoff_config
+        assert handoff["tee_range"]["status"] == "configured"
+        assert handoff["tee_range"]["source"] == "--iwr6843-tee-m"
+        assert handoff["tee_range"]["tee_slant_range_m"] == pytest.approx(1.6 + ARRAY_DEPTH_M)
+        assert handoff["net_range"]["source"] == "--iwr6843-net-m"
+        assert handoff["net_range"]["assumed"] is False
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--iwr6843-self-trigger-bin", "3"], "requires --iwr6843-self-trigger"),
+            (["--iwr6843-self-trigger"], "needs --iwr6843-tee-m"),
+            (
+                ["--iwr6843-self-trigger", "--iwr6843-tee-m", "1.575", "--trigger", "speed"],
+                "use --trigger sound",
+            ),
+            (["--iwr6843-tee-m", "1.0"], "--iwr6843-tee-m must be at least 1.4"),
+            (["--iwr6843-tee-m", "nan"], "--iwr6843-tee-m must be at least 1.4"),
+            (["--iwr6843-net-m", "0"], "--iwr6843-net-m must be positive"),
+            (["--iwr6843-array-depth-m", "16"], "array depth"),
+            (["--iwr6843-array-depth-m", "-0.01"], "array depth"),
+        ],
+    )
+    def test_cli_refuses_setups_that_cannot_work(
+        self, monkeypatch, tmp_path, capsys, argv, message
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            _run_main(monkeypatch, tmp_path, *argv)
+
+        assert exc_info.value.code == 2
+        assert message in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            ["--iwr6843-self-trigger"],
+            ["--iwr6843-tee-m", "1.6"],
+            ["--iwr6843-net-m", "4"],
+            ["--iwr6843-array-depth-m", "0.016"],
+        ],
+    )
+    def test_iwr_overrides_require_the_iwr(self, monkeypatch, capsys, flag):
+        monkeypatch.setattr(sys, "argv", ["openflight-server", *flag])
+
+        with pytest.raises(SystemExit) as exc_info:
+            server_module.main()
+
+        assert exc_info.value.code == 2
+        assert f"{flag[0]} requires --iwr6843" in capsys.readouterr().err
+
+
+class TestSetupRecordAndRangeOverrides:
+    """--iwr6843-tee-m / --iwr6843-net-m stand against the setup record."""
+
+    @pytest.fixture
+    def runtime(self, monkeypatch):
+        calibration = Calibration.load("config/iwr6843_calibration_reference.json")
+        calibration.tee_range_m = 1.6
+        runtime = SimpleNamespace(
+            calibration=calibration,
+            calibration_provenance=None,
+            range_prior=None,
+            net_range_m=4.0,
+        )
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", {"enabled": True})
+        monkeypatch.setattr(server_module, "ball_at_address_monitor", None)
+        monkeypatch.setattr(server_module, "camera_capture_config", {"enabled": False})
+        monkeypatch.setattr(server_module, "_when_idle", lambda action: action())
+        return runtime
+
+    @staticmethod
+    def _handoff(monkeypatch, *, tee=None, net=None):
+        args = SimpleNamespace(
+            iwr6843_ball_height_m=server_module.BALL_RADIUS_M,
+            iwr6843_tee_range_m=tee,
+            iwr6843_net_range_m=net,
+        )
+        monkeypatch.setattr(server_module, "setup_handoff_config", {})
+        server_module.init_setup_handoff(args, None)
+
+    _RANGE = {"range_m": 2.0, "uncertainty_m": 0.05, "source": "camera", "side_offset_m": 0.1}
+
+    def test_the_setup_ball_range_replaces_an_unset_tee(self, monkeypatch, runtime):
+        self._handoff(monkeypatch)
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert runtime.calibration.tee_range_m is None
+        assert runtime.range_prior.range_m == 2.0
+        assert server_module.setup_handoff_config["tee_range"]["status"] == "prior"
+
+    def test_a_tee_override_stands_against_the_setup_ball_range(self, monkeypatch, runtime):
+        self._handoff(monkeypatch, tee=1.6)
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert runtime.calibration.tee_range_m == 1.6
+        assert runtime.range_prior is None
+        # the setup still places the ball sideways
+        assert runtime.calibration.lateral_tee_offset_m == pytest.approx(0.1)
+        tee = server_module.setup_handoff_config["tee_range"]
+        assert (tee["source"], tee["tee_slant_range_m"]) == ("--iwr6843-tee-m", 1.6)
+
+    def test_the_setup_net_range_replaces_an_unset_net(self, monkeypatch, runtime):
+        self._handoff(monkeypatch)
+        server_module.apply_setup_net_range({"value_m": 3.2, "source": "camera_floor_line"})
+
+        assert runtime.net_range_m == 3.2
+        assert server_module.setup_handoff_config["net_range"]["net_range_m"] == 3.2
+
+    def test_a_net_override_stands_against_the_setup_net_range(self, monkeypatch, runtime):
+        self._handoff(monkeypatch, net=4.0)
+        server_module.apply_setup_net_range({"value_m": 3.2, "source": "camera_floor_line"})
+
+        assert runtime.net_range_m == 4.0
+        assert server_module.setup_handoff_config["net_range"]["source"] == "--iwr6843-net-m"
+
+
+class TestSelfTriggerArming:
+    """start_monitor has the OPS reader send S! before the board is armed."""
+
+    @staticmethod
+    def _start(monkeypatch, *, watch_self_trigger, source):
+        from openflight.rolling_buffer.trigger import SoundTrigger
+
+        events = []
+
+        class FakeOpsMonitor:
+            def __init__(self, **kwargs):
+                self.trigger = SoundTrigger(source=source)
+
+            def connect(self):
+                pass
+
+            def start(self, **kwargs):
+                events.append("ops started")
+
+            def stop(self):
+                pass
+
+            def disconnect(self):
+                pass
+
+        class FakeCaptureMonitor:
+            port = "/dev/iwr"
+            radar = SimpleNamespace(baud=921600)
+
+            def __init__(self):
+                self.watch_self_trigger = watch_self_trigger
+                self.observers = []
+
+            def add_trigger_observer(self, observer):
+                self.observers.append(observer)
+                events.append("observer")
+
+            def remove_trigger_observer(self, observer):
+                if observer in self.observers:
+                    self.observers.remove(observer)
+
+            def arm(self):
+                events.append("armed")
+
+        capture_monitor = FakeCaptureMonitor()
+        monkeypatch.setattr("openflight.rolling_buffer.RollingBufferMonitor", FakeOpsMonitor)
+        monkeypatch.setattr(server_module, "monitor", None)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(server_module, "_attach_gate_edge_listener", lambda: None)
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(capture_monitor=capture_monitor)
+        )
+        server_module.start_monitor(port="/dev/ops", trigger_type="sound")
+        ops_monitor = server_module.monitor
+        # the observers as start_monitor left them, before stop_monitor drops its own
+        observers = list(capture_monitor.observers)
+        server_module.stop_monitor()
+        events.append(("left after stop", list(capture_monitor.observers)))
+        return events, observers, ops_monitor
+
+    def test_a_board_fire_asks_the_ops_reader_for_s_bang_once_armed(self, monkeypatch):
+        events, observers, ops_monitor = self._start(
+            monkeypatch, watch_self_trigger=True, source="iwr6843"
+        )
+
+        assert events[0] == "ops started"
+        # wired before arming, so the first fire after arming is caught
+        assert events.index("observer") < events.index("armed")
+        fire = observers[0]
+        # no OPS wait in progress: the request is dropped, not left pending
+        assert fire(1.0) is False
+        assert ops_monitor.trigger.awaiting_request is False
+        # a stopped OPS monitor's request goes with it: a restart wires its own
+        _label, left = events[-1]
+        assert fire not in left
+
+    def test_the_sound_gate_capture_is_armed_without_an_ops_request(self, monkeypatch):
+        events, _observers, _ops = self._start(
+            monkeypatch, watch_self_trigger=False, source="sound"
+        )
+
+        assert "observer" not in events[: events.index("armed")]
+        assert server_module._ops_request_observer is None
