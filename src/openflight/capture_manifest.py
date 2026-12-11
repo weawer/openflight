@@ -67,8 +67,9 @@ def _not_measured(iwr6843: dict[str, Any]) -> list[str]:
     if iwr6843.get("radar_height_m") is None:
         missing.append("radar_height_m")
     # The calibration file's tilt is the reference board's unless someone
-    # measured this mount and passed it, or saved it from the phone.
-    if iwr6843.get("tilt_source") not in ("command_line", "ios_companion"):
+    # measured this mount and passed it, saved it from the phone, or the
+    # enclosure's rig file gave it.
+    if iwr6843.get("tilt_source") not in ("command_line", "ios_companion", "rig_file"):
         missing.append("tilt_deg")
     return missing
 

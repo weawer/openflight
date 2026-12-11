@@ -29,7 +29,7 @@ from flask import Flask, Response, jsonify, request, send_file, send_from_direct
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
-from . import kiosk_extensions
+from . import __version__, kiosk_extensions
 from .acoustic_timing import sound_timing_inputs
 from .air.bme280 import find_bme280
 from .air.conditions import AirConditions, isa_default
@@ -46,6 +46,7 @@ from .ble.protocol import (
     encode_shot_event,
     stable_shot_event_id,
 )
+from .capture_manifest import build_capture_manifest, git_commit, write_capture_manifest
 from .clubs import ClubType
 from .clubs.physics import (
     SHOT_SIMULATION_DEFAULTS,
@@ -2856,6 +2857,37 @@ def _expected_inclinometer_orientation() -> dict:
     return rig_geometry.expected_inclinometer_orientation().as_dict()
 
 
+def _write_iwr6843_capture_manifest(session_logger, ops: dict | None) -> Path | None:
+    """Write the session's setup next to its IWR6843 dumps (#383).
+
+    Only when dumps are saved. A failure is logged, never raised: a manifest
+    must not stop a session from starting.
+    """
+    if not iwr6843_runtime_config.get("raw_dump_saved") or session_logger is None:
+        return None
+    try:
+        manifest = build_capture_manifest(
+            session_id=session_logger.session_id,
+            session_log=session_logger.session_path,
+            app_version=__version__,
+            git_commit=git_commit(),
+            argv=sys.argv,
+            iwr6843=iwr6843_runtime_config,
+            ops=ops,
+        )
+        path = write_capture_manifest(iwr6843_runtime_config["output_dir"], manifest)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning("[SERVER] Could not write the IWR6843 capture manifest: %s", error)
+        return None
+    logger.info("[SERVER] IWR6843 capture manifest: %s", path)
+    if manifest["not_measured"]:
+        logger.warning(
+            "[SERVER] Not measured for this setup (defaults used): %s",
+            ", ".join(manifest["not_measured"]),
+        )
+    return path
+
+
 def _session_start_config() -> dict:
     """Return hardware configuration recorded at session start."""
     config = radar_config.copy()
@@ -3614,8 +3646,9 @@ def _check_iwr6843_overrides(parser, args) -> None:
     """Refuse IWR overrides that cannot work, and resolve what they leave unset:
     ``args.iwr6843_config`` (the profile for the trigger), the tee and net
     overrides as antenna range in ``args.iwr6843_tee_range_m`` and
-    ``args.iwr6843_net_range_m`` (None: the setup record decides), and the
-    self-trigger as ``args.iwr6843_self_trigger_config``."""
+    ``args.iwr6843_net_range_m`` (None: the setup record decides), the array
+    depth and its source as ``args.iwr6843_array_depth``, and the self-trigger
+    as ``args.iwr6843_self_trigger_config``."""
     from .iwr6843.calibration import (  # pylint: disable=import-outside-toplevel
         MIN_TEE_RANGE_M,
         resolve_array_depth_m,
@@ -3631,6 +3664,7 @@ def _check_iwr6843_overrides(parser, args) -> None:
             parser.error(f"{flag} requires --iwr6843")
     args.iwr6843_tee_range_m = args.iwr6843_net_range_m = None
     args.iwr6843_self_trigger_config = None
+    args.iwr6843_array_depth = (None, None)
     args.iwr6843_config = _iwr6843_config_path(args)
     if not args.iwr6843:
         return
@@ -3642,11 +3676,12 @@ def _check_iwr6843_overrides(parser, args) -> None:
     if args.iwr6843_net_m is not None and not args.iwr6843_net_m > 0.0:
         parser.error(f"--iwr6843-net-m must be positive, got {args.iwr6843_net_m}")
     try:
-        array_depth_m, _source = resolve_array_depth_m(
+        array_depth_m, array_depth_source = resolve_array_depth_m(
             args.iwr6843_array_depth_m, _iwr6843_calibration_path(args)
         )
     except ValueError as error:
         parser.error(f"--iwr6843-array-depth-m or the calibration's array_depth_m: {error}")
+    args.iwr6843_array_depth = (array_depth_m, array_depth_source)
     args.iwr6843_tee_range_m = _iwr6843_antenna_range_m(args.iwr6843_tee_m, array_depth_m)
     args.iwr6843_net_range_m = _iwr6843_antenna_range_m(args.iwr6843_net_m, array_depth_m)
     try:
@@ -3774,6 +3809,8 @@ def init_iwr6843(
     tee_band_bins: float | None = None,
     ball_snr: float | None = None,
     veto_no_ball: bool = False,
+    array_depth_m: float | None = None,
+    array_depth_source: str | None = None,
 ) -> bool:
     """Initialize TI capture and the LCMF launch estimator.
 
@@ -3803,6 +3840,8 @@ def init_iwr6843(
       board's result shows no ball flight.
 
     ``flight`` (net, range or course) is where the host clamps ball tracks.
+    ``array_depth_m`` and ``array_depth_source`` (flag, calibration or default)
+    are only recorded: the command line's tee and net already include them.
     """
     global iwr6843_runtime, iwr6843_runtime_config  # pylint: disable=global-statement
     for name, value in (
@@ -4006,6 +4045,8 @@ def init_iwr6843(
                 capture_monitor.onboard_tracking if self_trigger is not None else None
             ),
             "full_capture": full_capture,
+            "array_depth_m": array_depth_m,
+            "array_depth_source": array_depth_source,
             "readback": save_dumps if self_trigger is not None else True,
             "capture_format": _capture_format(config_path),
             "ball_detector": ball_detector,
@@ -8900,6 +8941,94 @@ def _retain_native_candidate(shot, session_log, session_uuid, *, late=False):
             session_log.log_event("capture_candidate", record)
 
 
+def _plan_late_window(shot: Shot):
+    """Late looks for this shot (marked pending on it), or None.
+
+    Only the self-trigger's in-process radar can take the looks, and only in
+    open flight (--iwr6843-flight range or course) with a vertical launch.
+    """
+    if (
+        not getattr(iwr6843_runtime, "self_trigger_enabled", False)
+        or shot.mode == "mock"
+        or shot.impact_timestamp is None
+    ):
+        return None
+    plan = iwr6843_runtime.plan_late_window(
+        ball_speed_mph=shot.ball_speed_mph,
+        launch_angle_deg=shot.launch_angle_vertical,
+        spin_rpm=shot.spin_rpm,
+    )
+    if plan is None:
+        return None
+    shot.late_window = {**plan.to_dict(), "status": "pending"}
+    logger.info(
+        "[SERVER] Late window planned: apex %.2fs, looks at %.2fs and %.2fs",
+        plan.apex_t_s,
+        plan.looks[0].t_s,
+        plan.looks[-1].t_s,
+    )
+    return plan
+
+
+def _start_late_window(shot: Shot, plan) -> None:
+    """Queue the late looks after the shot is published; update it when done."""
+    session_log = get_session_logger()
+    session_uuid = getattr(session_log, "active_session_uuid", None) if session_log else None
+
+    def on_measured(measured: dict | None) -> None:
+        _apply_late_window_result(shot, measured, session_uuid=session_uuid)
+
+    queued = iwr6843_runtime.measure_late_window(
+        plan,
+        impact_timestamp=shot.impact_timestamp,
+        on_measured=on_measured,
+    )
+    if not queued:
+        _apply_late_window_result(shot, None, session_uuid=session_uuid)
+
+
+def _apply_late_window_result(
+    shot: Shot, measured: dict | None, *, session_uuid: str | None
+) -> None:
+    """Record the late looks and publish the measured descent, if any.
+
+    The descent is the only landing angle the kiosk shows: no modelled one
+    stands in when the looks miss.
+    """
+    record = dict(shot.late_window or {})
+    record["measured"] = measured
+    descent = measured.get("descent_deg") if measured is not None else None
+    record["status"] = "measured" if descent is not None else "missed"
+    shot.late_window = record
+    if descent is not None:
+        shot.descent_angle_deg = descent
+        shot.landing_angle_deg = descent
+        shot.landing_angle_source = "late_window_model_assisted"
+    logger.info(
+        "[SERVER] Late window %s for shot #%s%s",
+        record["status"],
+        shot.shot_number,
+        f": descent {descent:.1f} deg" if descent is not None else "",
+    )
+    try:
+        session_log = get_session_logger()
+        if session_log:
+            session_log.log_late_window(
+                shot_number=_shot_number_for_log(shot, session_log),
+                record=record,
+            )
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning("[SERVER] Failed to log late window: %s", error, exc_info=True)
+    try:
+        publish_shot_update(
+            shot,
+            update={"late_window": record["status"], "descent_angle_deg": descent},
+            session_uuid=session_uuid,
+        )
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning("[SERVER] Failed to publish the late window: %s", error, exc_info=True)
+
+
 def _finalize_shot_detected(
     shot: Shot,
     *,
@@ -8948,6 +9077,14 @@ def _finalize_shot_detected(
             carry_source = None
             shot.carry_spin_adjusted = None
             shot.carry_status = CARRY_NOT_MEASURED
+    # Open flight under the self-trigger: the late looks run after the shot is out.
+    late_plan = (
+        _isolated_stage(shot, "late_window", _plan_late_window, shot)
+        if late_update is None
+        else None
+    )
+    if late_plan is _STAGE_FAILED:
+        late_plan = None
     if shot.spin_rejection_reason:
         logger.info(
             "[SERVER] Spin unavailable: %s (snr=%s, candidate=%s rpm)",
@@ -9150,6 +9287,10 @@ def _finalize_shot_detected(
 
     # Forward to simulator connectors (optional)
     _forward_shot_to_simulators(shot)
+
+    # Seconds of radar time; runs on the IWR worker after the shot is out.
+    if late_plan is not None:
+        _isolated_stage(shot, "late_window", _start_late_window, shot, late_plan)
 
     # Debug logging (optional)
     if debug_mode:
@@ -10139,6 +10280,17 @@ def start_monitor(
             config=session_config,
             mode="swing-speed" if swing_speed_mode else ("mock" if mock else "rolling-buffer"),
             trigger_type=None if swing_speed_mode or mock else trigger_type,
+        )
+        _write_iwr6843_capture_manifest(
+            session_logger,
+            (
+                {
+                    "firmware": radar_info.get("Version"),
+                    "baud": getattr(getattr(monitor, "radar", None), "baud", None),
+                }
+                if radar_info
+                else None
+            ),
         )
         if not mock and radar_info:
             session_logger.log_connection(
@@ -11778,6 +11930,8 @@ def main():
             tee_band_bins=args.iwr6843_tee_band_bins,
             ball_snr=args.iwr6843_ball_snr,
             veto_no_ball=args.iwr6843_veto_no_ball,
+            array_depth_m=args.iwr6843_array_depth[0],
+            array_depth_source=args.iwr6843_array_depth[1],
         ):
             print(
                 "IWR6843 enabled (LCMF launch angle, "

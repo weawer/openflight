@@ -7704,6 +7704,13 @@ class TestSelfTriggerBoardCli:
         assert received["ball_snr"] == 3.0
         assert received["flight"] == "range"
 
+    def test_cli_array_depth_and_its_source_reach_init(self, monkeypatch, tmp_path):
+        received = _run_main(monkeypatch, tmp_path, "--iwr6843-array-depth-m", "0.04")
+
+        assert received["array_depth_m"] == 0.04
+        assert received["array_depth_source"] is not None
+        assert received["array_depth_source"] != "default"
+
     def test_cli_defaults_leave_the_board_settings_to_init(self, monkeypatch, tmp_path):
         received = _run_main(monkeypatch, tmp_path)
 
@@ -8408,3 +8415,312 @@ def test_a_cfg_whose_format_cannot_be_read_does_not_fail_init(monkeypatch, tmp_p
     )
     assert ok
     assert server_module.iwr6843_runtime_config["capture_format"] is None
+
+
+class TestSelfTriggerLateWindow:
+    """Open flight under the self-trigger: two late looks measure the descent (5A)."""
+
+    @staticmethod
+    def _plan():
+        from openflight.iwr6843.late_window import LateLook, LateWindowPlan
+
+        return LateWindowPlan(
+            enabled=True,
+            reason="open_flight",
+            apex_t_s=2.4,
+            looks=(
+                LateLook(t_s=2.0, downrange_m=60.0, height_m=25.0, slant_range_m=65.0),
+                LateLook(t_s=3.0, downrange_m=90.0, height_m=24.0, slant_range_m=93.0),
+            ),
+        )
+
+    class _Runtime:
+        def __init__(self, *, self_trigger=True, plan=None, queued=True, measured=None):
+            self.self_trigger_enabled = self_trigger
+            self._plan = plan
+            self._queued = queued
+            self._measured = measured
+            self.planned_with = None
+            self.measured_with = None
+
+        def plan_late_window(self, **kwargs):
+            self.planned_with = kwargs
+            return self._plan
+
+        def measure_late_window(self, plan, *, impact_timestamp, on_measured):
+            self.measured_with = (plan, impact_timestamp)
+            if self._queued:
+                on_measured(self._measured)
+            return self._queued
+
+    @staticmethod
+    def _shot(**overrides):
+        values = {
+            "ball_speed_mph": 120.0,
+            "club_speed_mph": 85.0,
+            "timestamp": datetime(2026, 12, 11, 9, 0, 0),
+            "impact_timestamp": 100.0,
+            "club": ClubType.IRON_7,
+            "launch_angle_vertical": 18.0,
+            "spin_rpm": 6800.0,
+            "shot_number": 3,
+            "mode": "rolling-buffer",
+        }
+        values.update(overrides)
+        return Shot(**values)
+
+    @pytest.fixture
+    def published(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(
+            server_module,
+            "publish_shot_update",
+            lambda shot, *, update, session_uuid: sent.append(update) or True,
+        )
+        return sent
+
+    def test_the_plan_marks_the_shot_pending_with_its_looks(self, monkeypatch):
+        runtime = self._Runtime(plan=self._plan())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        shot = self._shot()
+
+        plan = server_module._plan_late_window(shot)
+
+        assert plan is runtime._plan
+        assert shot.late_window["status"] == "pending"
+        assert shot.late_window["apex_t_s"] == 2.4
+        assert len(shot.late_window["looks"]) == 2
+        assert runtime.planned_with == {
+            "ball_speed_mph": 120.0,
+            "launch_angle_deg": 18.0,
+            "spin_rpm": 6800.0,
+        }
+
+    @pytest.mark.parametrize(
+        "runtime_kwargs, shot_kwargs",
+        [
+            ({"self_trigger": False}, {}),
+            ({}, {"mode": "mock"}),
+            ({}, {"impact_timestamp": None}),
+        ],
+        ids=["sound-gate", "mock", "no-impact-time"],
+    )
+    def test_no_late_window_without_the_self_triggers_radar(
+        self, monkeypatch, runtime_kwargs, shot_kwargs
+    ):
+        runtime = self._Runtime(plan=self._plan(), **runtime_kwargs)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        shot = self._shot(**shot_kwargs)
+
+        assert server_module._plan_late_window(shot) is None
+        assert shot.late_window is None
+        assert runtime.planned_with is None
+
+    def test_no_runtime_means_no_late_window(self, monkeypatch):
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        shot = self._shot()
+        assert server_module._plan_late_window(shot) is None
+        assert shot.late_window is None
+
+    def test_a_net_session_plans_nothing(self, monkeypatch):
+        monkeypatch.setattr(server_module, "iwr6843_runtime", self._Runtime(plan=None))
+        shot = self._shot()
+        assert server_module._plan_late_window(shot) is None
+        assert shot.late_window is None
+
+    def test_a_measured_descent_is_the_landing_angle(self, monkeypatch, published):
+        runtime = self._Runtime(plan=self._plan(), measured={"descent_deg": 41.5})
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        shot = self._shot()
+        plan = server_module._plan_late_window(shot)
+
+        server_module._start_late_window(shot, plan)
+
+        assert runtime.measured_with == (plan, 100.0)
+        assert shot.late_window["status"] == "measured"
+        assert shot.late_window["measured"] == {"descent_deg": 41.5}
+        assert shot.descent_angle_deg == 41.5
+        assert shot.landing_angle_deg == 41.5
+        assert shot.landing_angle_source == "late_window_model_assisted"
+        assert published == [{"late_window": "measured", "descent_angle_deg": 41.5}]
+
+    @pytest.mark.parametrize(
+        "runtime_kwargs",
+        [{"measured": None}, {"measured": {"descent_deg": None}}, {"queued": False}],
+        ids=["no-looks", "no-descent", "not-queued"],
+    )
+    def test_a_missed_window_leaves_no_landing_angle(
+        self, monkeypatch, published, runtime_kwargs
+    ):
+        """5A: no ballistic landing angle stands in for a missed look."""
+        runtime = self._Runtime(plan=self._plan(), **runtime_kwargs)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        shot = self._shot()
+        plan = server_module._plan_late_window(shot)
+
+        server_module._start_late_window(shot, plan)
+
+        assert shot.late_window["status"] == "missed"
+        assert shot.descent_angle_deg is None
+        assert shot.landing_angle_deg is None
+        assert shot.landing_angle_source is None
+        assert published == [{"late_window": "missed", "descent_angle_deg": None}]
+
+    def test_the_result_is_logged_against_the_shot(self, monkeypatch):
+        logged = []
+        session_log = SimpleNamespace(
+            active_session_uuid="uuid-1",
+            stats={"shots_detected": 0},
+            log_late_window=lambda **kwargs: logged.append(kwargs),
+        )
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: session_log)
+        sessions = []
+        monkeypatch.setattr(
+            server_module,
+            "publish_shot_update",
+            lambda shot, *, update, session_uuid: sessions.append(session_uuid) or True,
+        )
+        runtime = self._Runtime(plan=self._plan(), measured={"descent_deg": 40.0})
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        shot = self._shot()
+
+        server_module._start_late_window(shot, server_module._plan_late_window(shot))
+
+        assert logged[0]["shot_number"] == 3
+        assert logged[0]["record"]["status"] == "measured"
+        assert sessions == ["uuid-1"]
+
+    def test_a_failing_publish_does_not_raise_from_the_worker(self, monkeypatch):
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("socket gone")
+
+        monkeypatch.setattr(server_module, "publish_shot_update", broken)
+        shot = self._shot(late_window={"status": "pending"})
+
+        server_module._apply_late_window_result(shot, {"descent_deg": 39.0}, session_uuid=None)
+
+        assert shot.late_window["status"] == "measured"
+
+    def test_finalization_starts_the_looks_after_the_simulators(self, monkeypatch, published):
+        order = []
+        runtime = self._Runtime(plan=self._plan(), measured={"descent_deg": 42.0})
+        original = runtime.measure_late_window
+
+        def measure(*args, **kwargs):
+            order.append("late_window")
+            return original(*args, **kwargs)
+
+        runtime.measure_late_window = measure
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            server_module, "_forward_shot_to_simulators", lambda _shot: order.append("sims")
+        )
+        shot = self._shot()
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert order == ["sims", "late_window"]
+        assert shot.late_window["status"] == "measured"
+
+    def test_a_late_update_does_not_plan_the_looks_again(self, monkeypatch, published):
+        runtime = self._Runtime(plan=self._plan())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
+        shot = self._shot()
+
+        server_module._finalize_shot_detected(
+            shot,
+            emit_event="shot",
+            late_update=server_module._LateShotUpdate(first_result_reason="test", late_by_ms=5.0),
+        )
+
+        assert runtime.planned_with is None
+        assert runtime.measured_with is None
+
+    def test_a_failing_plan_is_a_stage_error_not_a_lost_shot(self, monkeypatch, published):
+        class Broken(self._Runtime):
+            def plan_late_window(self, **kwargs):
+                raise RuntimeError("planner broke")
+
+        runtime = Broken(plan=self._plan())
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module.socketio, "emit", lambda *args, **kwargs: None)
+        shot = self._shot()
+
+        server_module._finalize_shot_detected(shot, emit_event="shot")
+
+        assert "planner broke" in shot.stage_errors["late_window"]
+        assert runtime.measured_with is None
+
+
+class TestIwr6843CaptureManifest:
+    """The session's setup is written next to its IWR6843 dumps."""
+
+    @staticmethod
+    def _session_log(tmp_path):
+        return SimpleNamespace(session_id="s1", session_path=tmp_path / "session_s1.jsonl")
+
+    @staticmethod
+    def _config(tmp_path, **overrides):
+        values = {
+            "raw_dump_saved": True,
+            "output_dir": str(tmp_path / "dumps"),
+            "tilt_deg": 5.0,
+            "tilt_source": "rig_file",
+            "array_depth_m": 0.03,
+            "array_depth_source": "flag",
+        }
+        values.update(overrides)
+        return values
+
+    def test_a_session_with_saved_dumps_gets_a_manifest(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", self._config(tmp_path))
+
+        path = server_module._write_iwr6843_capture_manifest(
+            self._session_log(tmp_path), {"firmware": "1.4.0", "baud": 115200}
+        )
+
+        manifest = json.loads(path.read_text())
+        assert path.parent == tmp_path / "dumps"
+        assert manifest["session_id"] == "s1"
+        assert manifest["ops243"] == {"firmware": "1.4.0", "baud": 115200}
+        assert "tilt_deg" not in manifest["not_measured"]
+        assert "array_depth_m" not in manifest["not_measured"]
+
+    @pytest.mark.parametrize(
+        "config",
+        [{}, {"raw_dump_saved": False}],
+        ids=["no-iwr", "dumps-not-saved"],
+    )
+    def test_no_manifest_without_saved_dumps(self, monkeypatch, tmp_path, config):
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", config)
+        assert (
+            server_module._write_iwr6843_capture_manifest(self._session_log(tmp_path), None)
+            is None
+        )
+        assert not (tmp_path / "dumps").exists()
+
+    def test_a_failed_write_does_not_stop_the_session(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", self._config(tmp_path))
+
+        def broken(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(server_module, "write_capture_manifest", broken)
+        assert (
+            server_module._write_iwr6843_capture_manifest(self._session_log(tmp_path), None)
+            is None
+        )
+
+    def test_init_records_the_array_depth_and_its_source(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        ok, _captured = TestSelfTriggerBoardSettings._init(  # pylint: disable=protected-access
+            monkeypatch, tmp_path, array_depth_m=0.04, array_depth_source="flag"
+        )
+        assert ok
+        assert server_module.iwr6843_runtime_config["array_depth_m"] == 0.04
+        assert server_module.iwr6843_runtime_config["array_depth_source"] == "flag"

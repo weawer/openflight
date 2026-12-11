@@ -135,3 +135,8 @@ def test_a_failed_git_command_gives_no_commit(monkeypatch):
         lambda *a, **k: subprocess.CompletedProcess(a, 128, stdout="", stderr="not a repo"),
     )
     assert cm.git_commit() is None
+
+
+def test_the_rig_files_tilt_is_this_enclosures_not_a_default(tmp_path):
+    manifest = _manifest(tmp_path, iwr6843=dict(IWR, tilt_source="rig_file"))
+    assert "tilt_deg" not in manifest["not_measured"]
