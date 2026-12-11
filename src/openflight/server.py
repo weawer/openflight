@@ -2038,6 +2038,7 @@ def _set_ball_range(prior, side: float | None, provenance: dict | None = None) -
             tee_range_uncertainty_m=0.0,
             lateral_tee_offset_m=lateral,
         )
+        _aim_iwr6843_self_trigger(prior)
     if iwr6843_runtime_config.get("enabled") and not tee_overridden:
         iwr6843_runtime_config["range_prior"] = prior.to_dict() if prior is not None else None
         iwr6843_runtime_config["tee_range_status"] = (
@@ -2058,6 +2059,45 @@ def _set_ball_range(prior, side: float | None, provenance: dict | None = None) -
         ),
     }
     logger.info("[SERVER] Ball range prior now %s, side offset %s", prior, side)
+
+
+def _aim_iwr6843_self_trigger(prior) -> None:
+    """Aim a self-trigger that follows the setup at the setup's ball range.
+
+    The board restarts with the new bin and capture windows (a few seconds,
+    behind any capture). A cleared range keeps the last bin: shots keep
+    firing on the old aim rather than not at all. A range the cfg cannot
+    watch is logged and recorded, and the trigger keeps its previous bin.
+    """
+    monitor = getattr(iwr6843_runtime, "capture_monitor", None)
+    trigger = getattr(monitor, "self_trigger", None)
+    if trigger is None or not trigger.follows_setup:
+        return
+    if prior is None:
+        logger.info("[SERVER] Ball range cleared: the self-trigger keeps %s", trigger.describe())
+        return
+    try:
+        aimed = monitor.aim_self_trigger(prior.range_m)
+    except (ValueError, RuntimeError) as error:
+        logger.warning(
+            "[SERVER] Self-trigger not aimed at the setup's ball range %.3f m: %s",
+            prior.range_m,
+            error,
+        )
+        if iwr6843_runtime_config.get("enabled"):
+            iwr6843_runtime_config["self_trigger_error"] = str(error)
+        return
+    if aimed is None:
+        return
+    logger.info(
+        "[SERVER] Self-trigger aimed at the setup's ball range %.3f m: %s",
+        prior.range_m,
+        aimed.command,
+    )
+    if iwr6843_runtime_config.get("enabled"):
+        iwr6843_runtime_config["self_trigger"] = aimed.command
+        iwr6843_runtime_config["self_trigger_tee_range_m"] = prior.range_m
+        iwr6843_runtime_config["self_trigger_error"] = None
 
 
 def _iwr_range_overridden(key: str) -> bool:
@@ -3577,20 +3617,16 @@ def _iwr6843_calibration_path(args) -> str:
 def _self_trigger_config(args, array_depth_m: float | None = None) -> "SelfTriggerConfig | None":
     """--iwr6843-self-trigger turns the firmware trigger on; the rest only tunes it.
 
-    The board watches a bin it takes when configured, so the self-trigger needs
-    the tee as --iwr6843-tee-m: the setup record arrives too late for it.
-    Raises ValueError for tuning flags without the switch, so a partial
-    command line cannot silently change which trigger drives the shot.
+    Without --iwr6843-tee-m (or an explicit bin) the trigger waits for the
+    tee: the board starts with its trigger off and the setup record's ball
+    range aims it (_aim_iwr6843_self_trigger). Raises ValueError for tuning
+    flags without the switch, so a partial command line cannot silently
+    change which trigger drives the shot.
     """
     from .iwr6843.monitor import (  # pylint: disable=import-outside-toplevel
         self_trigger_from_flags,
     )
 
-    if args.iwr6843_self_trigger and args.iwr6843_tee_m is None:
-        raise ValueError(
-            "--iwr6843-self-trigger needs --iwr6843-tee-m: the board takes the bin it "
-            "watches when it is configured, before the setup record gives the tee"
-        )
     return self_trigger_from_flags(
         enabled=args.iwr6843_self_trigger,
         tee_from_front_m=args.iwr6843_tee_m,
@@ -3853,8 +3889,6 @@ def init_iwr6843(
             raise ValueError(f"init_iwr6843 needs a finite {name}, got {value!r}")
     if rig_tilt_deg is not None and radar_height_m is None:
         raise ValueError("init_iwr6843 needs the rig's radar_height_m")
-    if self_trigger is not None and tee_range_m is None:
-        raise ValueError("the IWR6843 self-trigger needs the tee range")
     from .iwr6843.setup_poll import BALL_DETECTOR_MODES  # pylint: disable=import-outside-toplevel
 
     if ball_detector not in BALL_DETECTOR_MODES:
@@ -4036,7 +4070,10 @@ def init_iwr6843(
             "enabled": True,
             "estimator": lcmf.NAME,
             "antenna_layout": calibration.antennas.as_dict(),
-            "self_trigger": self_trigger.command if self_trigger is not None else None,
+            "self_trigger": self_trigger.describe() if self_trigger is not None else None,
+            "self_trigger_follows_setup": (
+                self_trigger.follows_setup if self_trigger is not None else None
+            ),
             # What the board reported at start; None for firmware without "version".
             "firmware": asdict(firmware_version) if firmware_version is not None else None,
             "flight": flight,
@@ -11310,15 +11347,17 @@ def build_parser():
         action="store_true",
         help="Freeze the IWR ring when the firmware club track is predicted to cross "
         "the tee's range and send S! to the OPS, instead of the sound-gate edge. The "
-        "bin it watches comes from --iwr6843-tee-m, which it requires",
+        "bin it watches follows the setup record's ball range (the board's trigger is "
+        "off until there is one), or --iwr6843-tee-m when given",
     )
     parser.add_argument(
         "--iwr6843-self-trigger-bin",
         type=int,
         default=None,
         help="Global range-FFT bin the trigger watches, inside the cfg's first capture "
-        "window (default: two bins short of the ball, from --iwr6843-tee-m, moved by "
-        "--iwr6843-self-trigger-offset-m). Requires --iwr6843-self-trigger",
+        "window (default: two bins short of the ball, from --iwr6843-tee-m or the setup "
+        "record's ball range, moved by --iwr6843-self-trigger-offset-m). Requires "
+        "--iwr6843-self-trigger",
     )
     parser.add_argument(
         "--iwr6843-self-trigger-offset-m",
@@ -11403,7 +11442,8 @@ def build_parser():
         help="Override the setup record's tee: distance in metres from the enclosure "
         "front to the centre of the ball (horizontal is fine: the ball's height barely "
         "changes it). The array's depth behind the front is added internally "
-        f"(minimum: {MIN_TEE_RANGE_M:g}). Required by --iwr6843-self-trigger",
+        f"(minimum: {MIN_TEE_RANGE_M:g}). With --iwr6843-self-trigger it also fixes "
+        "the trigger's bin for the session",
     )
     parser.add_argument(
         "--iwr6843-net-m",

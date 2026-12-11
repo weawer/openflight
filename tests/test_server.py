@@ -6782,6 +6782,10 @@ class TestHardwareTriggerPlumbing:
             )
 
 
+# The self-trigger's own profile, where a 1.602 m ball range is bin 36 (+0.2 m offset).
+_SELF_TRIGGER_CFG = "config/iwr6843_l3dump_wide_24f2ms_53bin_iq16_window_hann.cfg"
+
+
 def _self_trigger_args(**overrides):
     values = {
         "iwr6843_self_trigger": False,
@@ -6822,12 +6826,19 @@ class TestSelfTriggerCli:
         with pytest.raises(ValueError, match="requires --iwr6843-self-trigger"):
             server_module._self_trigger_config(_self_trigger_args(**{flag: value}))
 
-    def test_the_switch_needs_the_tee_on_the_command_line(self):
-        """The board takes its bin when configured; the setup record comes later."""
-        with pytest.raises(ValueError, match="needs --iwr6843-tee-m"):
-            server_module._self_trigger_config(
-                _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=None)
-            )
+    def test_without_the_tee_the_switch_waits_for_the_setup_record(self):
+        """The board starts with its trigger off; the setup's ball range aims it."""
+        config = server_module._self_trigger_config(
+            _self_trigger_args(iwr6843_self_trigger=True, iwr6843_tee_m=None)
+        )
+
+        assert config.waiting_for_tee
+        assert config.follows_setup
+
+    def test_the_tee_tape_fixes_the_bin_for_the_session(self):
+        config = server_module._self_trigger_config(_self_trigger_args(iwr6843_self_trigger=True))
+
+        assert not config.follows_setup
 
     def test_switch_alone_watches_past_the_ball_at_snr_1(self):
         """A tee measured 1.575 m from the enclosure face is 1.602 m from the
@@ -7070,7 +7081,6 @@ class TestSelfTriggerStartup:
         ("argv", "message"),
         [
             (["--iwr6843-self-trigger-bin", "3"], "requires --iwr6843-self-trigger"),
-            (["--iwr6843-self-trigger"], "needs --iwr6843-tee-m"),
             (
                 ["--iwr6843-self-trigger", "--iwr6843-tee-m", "1.575", "--trigger", "speed"],
                 "use --trigger sound",
@@ -7160,6 +7170,104 @@ class TestSetupRecordAndRangeOverrides:
         assert runtime.calibration.lateral_tee_offset_m == pytest.approx(0.1)
         tee = server_module.setup_handoff_config["tee_range"]
         assert (tee["source"], tee["tee_slant_range_m"]) == ("--iwr6843-tee-m", 1.6)
+
+    class _AimingMonitor:
+        def __init__(self, trigger, error=None, aimed="new"):
+            self.self_trigger = trigger
+            self.error = error
+            self.aimed = aimed
+            self.aimed_at = []
+
+        def aim_self_trigger(self, range_m):
+            self.aimed_at.append(range_m)
+            if self.error is not None:
+                raise self.error
+            if self.aimed is None:
+                return None
+            return self.self_trigger.aimed_at(range_m, _SELF_TRIGGER_CFG)
+
+    @staticmethod
+    def _waiting_trigger():
+        from openflight.iwr6843.monitor import self_trigger_from_flags
+
+        return self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=_SELF_TRIGGER_CFG
+        )
+
+    def test_the_setup_ball_range_aims_a_waiting_self_trigger(self, monkeypatch, runtime):
+        runtime.capture_monitor = monitor = self._AimingMonitor(self._waiting_trigger())
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range({**self._RANGE, "range_m": 1.602})
+
+        assert monitor.aimed_at == [1.602]
+        config = server_module.iwr6843_runtime_config
+        assert config["self_trigger"] == "triggerCfg 36 1.0 1"
+        assert config["self_trigger_tee_range_m"] == 1.602
+        assert config["self_trigger_error"] is None
+
+    def test_a_tee_override_keeps_the_setup_from_moving_the_trigger(self, monkeypatch, runtime):
+        runtime.capture_monitor = monitor = self._AimingMonitor(self._waiting_trigger())
+        self._handoff(monkeypatch, tee=1.6)
+
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert monitor.aimed_at == []
+
+    def test_a_fixed_bin_is_not_moved_by_the_setup(self, monkeypatch, runtime):
+        from openflight.iwr6843.monitor import SelfTriggerConfig
+
+        runtime.capture_monitor = monitor = self._AimingMonitor(
+            SelfTriggerConfig(tee_bin=36, snr=1.0)
+        )
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert monitor.aimed_at == []
+
+    def test_a_cleared_ball_range_keeps_the_last_aim(self, monkeypatch, runtime):
+        runtime.capture_monitor = monitor = self._AimingMonitor(self._waiting_trigger())
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range(None)
+
+        assert monitor.aimed_at == []
+        assert "self_trigger" not in server_module.iwr6843_runtime_config
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError("outside the first capture window"), RuntimeError("not running")],
+    )
+    def test_a_range_the_board_cannot_watch_is_recorded_not_raised(
+        self, monkeypatch, runtime, error
+    ):
+        runtime.capture_monitor = self._AimingMonitor(self._waiting_trigger(), error=error)
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        config = server_module.iwr6843_runtime_config
+        assert config["self_trigger_error"] == str(error)
+        assert "self_trigger" not in config
+        # the rest of the setup still took effect
+        assert runtime.range_prior.range_m == 2.0
+
+    def test_an_unchanged_aim_records_nothing_new(self, monkeypatch, runtime):
+        runtime.capture_monitor = self._AimingMonitor(self._waiting_trigger(), aimed=None)
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert "self_trigger" not in server_module.iwr6843_runtime_config
+
+    def test_the_sound_gate_has_no_trigger_to_aim(self, monkeypatch, runtime):
+        runtime.capture_monitor = SimpleNamespace(self_trigger=None)
+        self._handoff(monkeypatch)
+
+        server_module.apply_setup_ball_range(self._RANGE)
+
+        assert runtime.range_prior.range_m == 2.0
 
     def test_the_setup_net_range_replaces_an_unset_net(self, monkeypatch, runtime):
         self._handoff(monkeypatch)

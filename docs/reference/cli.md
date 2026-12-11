@@ -69,7 +69,7 @@ The supported angle radar.
 | `--iwr6843-config` | default `config/iwr6843_l3dump_wide_24f3ms_53bin_iq16.cfg`; with `--iwr6843-self-trigger`, `config/iwr6843_l3dump_wide_24f2ms_53bin_iq16_window_hann.cfg` | TI RF config matching the flashed L3 firmware |
 | `--iwr6843-cal` | default this board's `~/.config/openflight/iwr6843_calibration.json` when it exists, else `config/iwr6843_calibration_reference.json` | TI complex array/range calibration JSON |
 | `--iwr6843-save-dumps` / `--no-iwr6843-save-dumps` | default on with the sound gate, off with `--iwr6843-self-trigger` | Save every shot's raw TI `.l3dump`, plus the session's capture manifest. `--debug` and cloud raw uploads keep them on disk regardless |
-| `--iwr6843-tee-m` | float, metres from the enclosure front; minimum `1.4` | Override the setup record's tee. The array depth is added internally. Required by `--iwr6843-self-trigger` |
+| `--iwr6843-tee-m` | float, metres from the enclosure front; minimum `1.4` | Override the setup record's tee. The array depth is added internally. With `--iwr6843-self-trigger` it fixes the trigger's bin for the session |
 | `--iwr6843-net-m` | float, metres from the enclosure front | Override the setup record's net. The array depth is added internally |
 | `--iwr6843-array-depth-m` | float; default the calibration's `array_depth_m`, else `0.027` | Antenna array depth behind the enclosure front, added to `--iwr6843-tee-m` and `--iwr6843-net-m` |
 | `--iwr6843-trigger-pin` | int; default `17` | BCM GPIO receiving the shared sound-trigger edge (default: 17) |
@@ -90,7 +90,7 @@ are refused without `--iwr6843-self-trigger`.
 
 | Flag | Type / default | Description |
 | --- | --- | --- |
-| `--iwr6843-self-trigger` | flag | Fire on the firmware's club track instead of the sound-gate edge. Requires `--iwr6843-tee-m` and `--trigger sound` |
+| `--iwr6843-self-trigger` | flag | Fire on the firmware's club track instead of the sound-gate edge. Requires `--trigger sound`. The bin follows the setup record's ball range (trigger off until there is one) unless `--iwr6843-tee-m` or `--iwr6843-self-trigger-bin` fixes it |
 | `--iwr6843-self-trigger-bin` | int | Range bin the trigger watches (default: two bins short of the ball, moved by the offset) |
 | `--iwr6843-self-trigger-offset-m` | float; default `0.2` | Move the default trigger bin downrange, in whole bins; negative moves it toward the radar. Not with `--iwr6843-self-trigger-bin` |
 | `--iwr6843-self-trigger-snr` | float; default `1` | Club threshold as a multiple of the firmware's noise floor, at least 1 |

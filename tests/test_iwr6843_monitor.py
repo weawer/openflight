@@ -2615,3 +2615,233 @@ def test_the_self_trigger_refuses_an_ops_trigger_that_cannot_send_s_bang(ops_tri
     with pytest.raises(RuntimeError, match="source iwr6843"):
         request_ops_capture_on_self_trigger(capture_monitor, ops_trigger)
     assert capture_monitor.observers == []
+
+
+# --- the self-trigger aimed by the setup record's ball range -----------------
+
+
+class _AimRadar(SelfTriggerRadar):
+    """Records the cfg lines each configuration sent, so the windows can be read."""
+
+    def __init__(self, raw: bytes):
+        super().__init__(raw)
+        self.config_lines: list[list[str] | None] = []
+
+    def send_config(self, path: str, lines=None):
+        super().send_config(path, lines)
+        self.config_lines.append(None if lines is None else list(lines))
+
+
+def _waiting_monitor(tmp_path, radar, **kwargs) -> IWR6843CaptureMonitor:
+    kwargs.setdefault("result_wait_s", 0.02)
+    return IWR6843CaptureMonitor(
+        config_path=Path(DEFAULT_IWR6843_CONFIG),
+        output_dir=tmp_path / "dumps",
+        radar=radar,
+        button_factory=FakeButton,
+        self_trigger=self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG
+        ),
+        **kwargs,
+    )
+
+
+def _trigger_commands(radar) -> list[str]:
+    return [line for line, _thread in radar.commands if line.startswith("triggerCfg")]
+
+
+class TestSelfTriggerWaitingForTheTee:
+    def test_without_a_tape_or_bin_the_trigger_waits_with_the_default_offset(self):
+        config = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG
+        )
+
+        assert config.waiting_for_tee
+        assert config.follows_setup
+        assert config.offset_m == pytest.approx(0.2)
+        assert config.snr == SELF_TRIGGER_DEFAULT_SNR
+        assert "ball range" in config.describe()
+        with pytest.raises(ValueError, match="no bin yet"):
+            _ = config.command
+
+    def test_a_tape_or_an_explicit_bin_fixes_the_bin(self):
+        taped = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=1.575, config_path=DEFAULT_IWR6843_CONFIG
+        )
+        pinned = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG, bin_index=36
+        )
+
+        for config in (taped, pinned):
+            assert not config.waiting_for_tee
+            assert not config.follows_setup
+            with pytest.raises(ValueError, match="fixed"):
+                config.aimed_at(1.8, DEFAULT_IWR6843_CONFIG)
+
+    def test_a_bad_offset_fails_at_startup_not_at_the_first_setup(self):
+        with pytest.raises(ValueError, match="offset must be within"):
+            self_trigger_from_flags(
+                enabled=True,
+                tee_from_front_m=None,
+                config_path=DEFAULT_IWR6843_CONFIG,
+                offset_m=5.0,
+            )
+
+    def test_aiming_matches_the_tape_for_the_same_antenna_range(self):
+        """A 1.575 m tape is 1.602 m from the array: the same bin either way."""
+        waiting = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG
+        )
+        taped = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=1.575, config_path=DEFAULT_IWR6843_CONFIG
+        )
+
+        aimed = waiting.aimed_at(1.602, DEFAULT_IWR6843_CONFIG)
+
+        assert aimed.tee_bin == taped.tee_bin == 36
+        assert aimed.follows_setup  # a later setup moves it again
+        assert aimed.command == "triggerCfg 36 1.0 1"
+
+    @pytest.mark.parametrize("bad", [float("nan"), 0.0, -1.0, float("inf")])
+    def test_a_range_that_is_not_a_distance_is_refused(self, bad):
+        waiting = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG
+        )
+        with pytest.raises(ValueError, match="finite and positive"):
+            waiting.aimed_at(bad, DEFAULT_IWR6843_CONFIG)
+
+    def test_a_range_outside_the_first_window_is_refused(self):
+        waiting = self_trigger_from_flags(
+            enabled=True, tee_from_front_m=None, config_path=DEFAULT_IWR6843_CONFIG
+        )
+        with pytest.raises(ValueError, match="outside the first capture window"):
+            waiting.aimed_at(9.0, DEFAULT_IWR6843_CONFIG)
+
+    def test_a_waiting_config_must_be_able_to_aim(self):
+        with pytest.raises(ValueError, match="needs an offset"):
+            SelfTriggerConfig(tee_bin=None, snr=1.0)
+
+    def test_the_board_starts_with_its_trigger_off_and_says_so(self, tmp_path, caplog):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+
+        with caplog.at_level(logging.WARNING, logger="openflight.iwr6843.monitor"):
+            monitor.start()
+        try:
+            assert _trigger_commands(radar) == [SELF_TRIGGER_OFF_COMMAND]
+            assert monitor.self_trigger_waiting
+            assert monitor.ready_snapshot()["self_trigger_waiting"] is True
+            # no tee yet: the cfg file's own windows
+            assert radar.config_lines == [None]
+            assert "no swing can fire it yet" in caplog.text
+        finally:
+            monitor.stop()
+
+    def test_aiming_restarts_the_board_on_the_new_bin_and_windows(self, tmp_path):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+        hooks = []
+        monitor.add_restart_hook(lambda hook_radar: hooks.append(hook_radar))
+        monitor.start()
+        try:
+            aimed = monitor.aim_self_trigger(1.602)
+
+            assert aimed.tee_bin == 36
+            assert _wait_until(lambda: len(radar.config_lines) == 2)
+            assert _wait_until(lambda: monitor.self_trigger == aimed)
+            assert _trigger_commands(radar) == [SELF_TRIGGER_OFF_COMMAND, "triggerCfg 36 1.0 1"]
+            assert monitor.tee_range_m == 1.602
+            assert not monitor.self_trigger_waiting
+            assert monitor.ready_snapshot()["self_trigger_waiting"] is False
+            # the windows now sit on the tee
+            assert radar.config_lines[1] is not None
+            assert radar.config_lines[1] == monitor._tee_relative_config_lines()
+            assert hooks == [radar]
+            # the restart ran on the worker, which owns the port
+            assert {thread for _line, thread in radar.commands[1:]} == {"iwr6843-capture"}
+        finally:
+            monitor.stop()
+
+    def test_aiming_at_the_same_range_again_does_nothing(self, tmp_path):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+        monitor.start()
+        try:
+            monitor.aim_self_trigger(1.602)
+            assert _wait_until(lambda: len(radar.config_lines) == 2)
+
+            assert monitor.aim_self_trigger(1.602) is None
+            time.sleep(0.05)
+            assert len(radar.config_lines) == 2
+        finally:
+            monitor.stop()
+
+    def test_a_move_within_the_same_bin_still_moves_the_windows(self, tmp_path):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+        monitor.start()
+        try:
+            first = monitor.aim_self_trigger(1.602)
+            assert _wait_until(lambda: len(radar.config_lines) == 2)
+            second = monitor.aim_self_trigger(1.603)
+
+            assert second is not None and second.tee_bin == first.tee_bin
+            assert _wait_until(lambda: len(radar.config_lines) == 3)
+            assert _wait_until(lambda: monitor.tee_range_m == 1.603)
+        finally:
+            monitor.stop()
+
+    def test_a_failed_restart_restores_the_previous_aim(self, tmp_path):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+        monitor.start()
+        try:
+            first = monitor.aim_self_trigger(1.602)
+            assert _wait_until(lambda: len(radar.config_lines) == 2)
+            # the new cfg is refused once, which leaves the board stopped (sensorStop
+            # went first); l3release cannot run it, so the rearm restarts the old aim
+            radar.config_errors.append(RuntimeError("cfg refused"))
+            radar.stats_replies.extend(["active=0 latched=0", "active=0 latched=0"])
+            monitor.aim_self_trigger(1.9)
+
+            assert _wait_until(lambda: len(radar.config_lines) == 3, timeout_s=2.0)
+            assert monitor.self_trigger == first
+            assert monitor.tee_range_m == 1.602
+            assert _trigger_commands(radar)[-1] == first.command
+        finally:
+            monitor.stop()
+
+    def test_aiming_needs_a_running_monitor(self, tmp_path):
+        monitor = _waiting_monitor(tmp_path, _AimRadar(_raw_dump()))
+        with pytest.raises(RuntimeError, match="not running"):
+            monitor.aim_self_trigger(1.602)
+
+    def test_a_monitor_without_the_self_trigger_has_nothing_to_aim(self, tmp_path):
+        monitor = IWR6843CaptureMonitor(
+            config_path=Path(DEFAULT_IWR6843_CONFIG),
+            output_dir=tmp_path / "dumps",
+            radar=FakeRadar(_raw_dump()),
+            button_factory=FakeButton,
+        )
+        assert monitor.self_trigger_waiting is False
+        with pytest.raises(ValueError, match="no self-trigger"):
+            monitor.aim_self_trigger(1.602)
+
+    def test_the_other_profile_leaves_a_waiting_trigger_off(self, tmp_path):
+        radar = _AimRadar(_raw_dump())
+        monitor = _waiting_monitor(tmp_path, radar)
+        monitor.start()
+        done = threading.Event()
+
+        def job(_radar):
+            try:
+                monitor.run_on_other_profile(lambda _r: None)
+            finally:
+                done.set()
+
+        try:
+            monitor.submit("late-window", job)
+            assert done.wait(1.0)
+            assert _trigger_commands(radar) == [SELF_TRIGGER_OFF_COMMAND] * 3
+        finally:
+            monitor.stop()

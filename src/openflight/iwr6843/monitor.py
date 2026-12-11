@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -353,12 +353,25 @@ def self_trigger_bin(
     """
     from openflight.iwr6843.calibration import ARRAY_DEPTH_M, antenna_range_m
 
+    depth_m = ARRAY_DEPTH_M if array_depth_m is None else array_depth_m
+    return self_trigger_bin_for_range(
+        antenna_range_m(tee_from_front_m, depth_m), config_path, fft_size, offset_m
+    )
+
+
+def self_trigger_bin_for_range(
+    tee_range_m: float,
+    config_path: str | Path,
+    fft_size: int = 128,
+    offset_m: float = 0.0,
+) -> int:
+    """``triggerCfg`` bin for the ball's slant range from the antenna array
+    (the setup record's ball range), as self_trigger_bin for a tape."""
     if not math.isfinite(offset_m) or abs(offset_m) > SELF_TRIGGER_MAX_OFFSET_M:
         raise ValueError(
             f"self-trigger offset must be within +/-{SELF_TRIGGER_MAX_OFFSET_M:g} m, got {offset_m}"
         )
-    depth_m = ARRAY_DEPTH_M if array_depth_m is None else array_depth_m
-    ball = tee_global_bin(antenna_range_m(tee_from_front_m, depth_m), config_path, fft_size)
+    ball = tee_global_bin(tee_range_m, config_path, fft_size)
     shift = int(round(offset_m / (RANGE_SPAN_M / fft_size)))
     watched = ball - SELF_TRIGGER_TEE_LEAD_BINS + shift
     return check_first_window_bin(
@@ -377,22 +390,64 @@ class SelfTriggerConfig:
     is predicted to cross the tee's range. (The range gate that fired from its
     own short track was removed on 2026-09-30.) The watch depth keeps its
     firmware default; ``triggerLog track`` on the board reports the track.
+
+    ``tee_bin`` None is a trigger still waiting for the tee: the board runs
+    with its trigger off until ``aimed_at`` gives it the setup record's ball
+    range. ``offset_m`` is how far downrange of the default bin ``aimed_at``
+    aims; None means the bin was fixed (``--iwr6843-self-trigger-bin`` or a
+    tape) and the setup record does not move it.
     """
 
-    tee_bin: int  # global range-FFT bin (tee_global_bin), not a window offset
+    tee_bin: int | None  # global range-FFT bin (tee_global_bin), not a window offset
     snr: float
+    offset_m: float | None = None
 
     def __post_init__(self) -> None:
-        if self.tee_bin < 0:
+        if self.tee_bin is not None and self.tee_bin < 0:
             raise ValueError(f"self-trigger bin must be >= 0, got {self.tee_bin}")
+        if self.tee_bin is None and self.offset_m is None:
+            raise ValueError("a self-trigger waiting for the tee needs an offset to aim with")
         if not math.isfinite(self.snr) or self.snr < 1.0:
             # Below the floor itself every frame would be a candidate.
             raise ValueError(f"self-trigger snr must be >= 1, got {self.snr}")
 
     @property
+    def waiting_for_tee(self) -> bool:
+        """True until a ball range has given the trigger its bin."""
+        return self.tee_bin is None
+
+    @property
+    def follows_setup(self) -> bool:
+        """True when the setup record's ball range moves the bin."""
+        return self.offset_m is not None
+
+    @property
     def command(self) -> str:
         """CLI line that arms this trigger: ``<bin> <snr> <on>``."""
+        if self.tee_bin is None:
+            raise ValueError("the self-trigger is waiting for the tee and has no bin yet")
         return f"triggerCfg {self.tee_bin} {self.snr} 1"
+
+    def describe(self) -> str:
+        """The command, or what the trigger is waiting for."""
+        if self.tee_bin is None:
+            return "waiting for the setup record's ball range"
+        return self.command
+
+    def aimed_at(self, tee_range_m: float, config_path: str | Path) -> "SelfTriggerConfig":
+        """This trigger aimed at a ball ``tee_range_m`` from the antenna array.
+
+        Raises ValueError for a fixed bin and for a range whose bin falls
+        outside the cfg's first capture window.
+        """
+        if self.offset_m is None:
+            raise ValueError("this self-trigger's bin is fixed; the setup record does not move it")
+        if not math.isfinite(tee_range_m) or tee_range_m <= 0.0:
+            raise ValueError(f"the ball range must be finite and positive, got {tee_range_m}")
+        return replace(
+            self,
+            tee_bin=self_trigger_bin_for_range(tee_range_m, config_path, offset_m=self.offset_m),
+        )
 
 
 def request_ops_capture_on_self_trigger(capture_monitor, ops_trigger) -> Callable[[float], bool]:
@@ -422,7 +477,7 @@ def request_ops_capture_on_self_trigger(capture_monitor, ops_trigger) -> Callabl
 def self_trigger_from_flags(
     *,
     enabled: bool,
-    tee_from_front_m: float,
+    tee_from_front_m: float | None,
     config_path: str | Path,
     bin_index: int | None = None,
     offset_m: float | None = None,
@@ -438,6 +493,9 @@ def self_trigger_from_flags(
     trigger here, so the same flags arm the same ``triggerCfg``.
     ``array_depth_m`` is the array's depth behind the enclosure front (None:
     ARRAY_DEPTH_M), which turns the tee tape into the range the bin is from.
+    Without a tape or a bin the trigger waits for the tee (``tee_bin`` None)
+    and the setup record's ball range aims it (SelfTriggerConfig.aimed_at); a
+    tape also leaves the bin to the setup record, which it overrides.
 
     Raises ValueError for tuning without the switch (a partial command line
     must not silently change which trigger drives the shot), for an offset
@@ -452,23 +510,28 @@ def self_trigger_from_flags(
         if tuning:
             raise ValueError(f"{', '.join(tuning)} requires {flag}")
         return None
-    if bin_index is None:
-        bin_index = self_trigger_bin(
-            tee_from_front_m,
-            config_path,
-            offset_m=SELF_TRIGGER_DEFAULT_OFFSET_M if offset_m is None else offset_m,
-            array_depth_m=array_depth_m,
-        )
-    elif offset_m is not None:
-        raise ValueError(
-            f"{flag}-offset-m moves the default bin; it cannot be combined with {flag}-bin"
-        )
-    else:
+    snr = SELF_TRIGGER_DEFAULT_SNR if snr is None else snr
+    if bin_index is not None:
+        if offset_m is not None:
+            raise ValueError(
+                f"{flag}-offset-m moves the default bin; it cannot be combined with {flag}-bin"
+            )
         check_first_window_bin(bin_index, config_path, f"self-trigger bin {bin_index}")
-    return SelfTriggerConfig(
-        tee_bin=bin_index,
-        snr=SELF_TRIGGER_DEFAULT_SNR if snr is None else snr,
+        return SelfTriggerConfig(tee_bin=bin_index, snr=snr)
+    offset_m = SELF_TRIGGER_DEFAULT_OFFSET_M if offset_m is None else offset_m
+    if tee_from_front_m is None:
+        # Checked now, so a bad offset fails at startup, not at the first setup.
+        if not math.isfinite(offset_m) or abs(offset_m) > SELF_TRIGGER_MAX_OFFSET_M:
+            raise ValueError(
+                f"self-trigger offset must be within +/-{SELF_TRIGGER_MAX_OFFSET_M:g} m, "
+                f"got {offset_m}"
+            )
+        return SelfTriggerConfig(tee_bin=None, snr=snr, offset_m=offset_m)
+    bin_index = self_trigger_bin(
+        tee_from_front_m, config_path, offset_m=offset_m, array_depth_m=array_depth_m
     )
+    # The tape fixes the bin: --iwr6843-tee-m overrides the setup record.
+    return SelfTriggerConfig(tee_bin=bin_index, snr=snr)
 
 
 # on=0 disables the firmware trigger (see l3_cli_triggerCfg).
@@ -911,7 +974,7 @@ class IWR6843CaptureMonitor:
             self.port,
             self.config_path.name,
             ", armed" if self._armed else ", waiting for OPS",
-            f", self-trigger {self.self_trigger.command!r}" if self.self_trigger else "",
+            f", self-trigger {self.self_trigger.describe()!r}" if self.self_trigger else "",
         )
 
     def _configure_radar(self) -> None:
@@ -1013,7 +1076,7 @@ class IWR6843CaptureMonitor:
         frozen = self.watch_self_trigger and latched is not None and latched.group(1) == "1"
         return active.group(1) == "1" and not frozen
 
-    def _restart_radar(self) -> None:
+    def _restart_radar(self, reason: str = "to rearm it after a capture") -> None:
         """start()'s configuration again, then the restart hooks."""
         self._configure_radar()
         for hook in self._restart_hooks:
@@ -1021,7 +1084,56 @@ class IWR6843CaptureMonitor:
                 hook(self.radar)
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.warning("[IWR6843] Restart hook failed", exc_info=True)
-        logger.warning("[IWR6843] Radar restarted to rearm it after a capture")
+        logger.warning("[IWR6843] Radar restarted %s", reason)
+
+    @property
+    def self_trigger_waiting(self) -> bool:
+        """True while the self-trigger has no bin: no swing can fire it."""
+        trigger = self.self_trigger
+        return trigger is not None and trigger.waiting_for_tee
+
+    def aim_self_trigger(self, tee_range_m: float) -> "SelfTriggerConfig | None":
+        """Aim the self-trigger at the setup record's ball range.
+
+        ``tee_range_m`` is the ball's slant range from the antenna array. The
+        bin and the capture windows move with it, so the worker restarts the
+        radar (a few seconds, behind any capture). Returns the new trigger,
+        or None when it already watches that bin from that range. Raises
+        ValueError for a fixed bin or a range outside the first window, and
+        RuntimeError when the monitor is not running.
+        """
+        current = self.self_trigger
+        if current is None:
+            raise ValueError("this IWR6843 monitor has no self-trigger to aim")
+        aimed = current.aimed_at(tee_range_m, self.config_path)
+        if aimed == current and self.tee_range_m == tee_range_m:
+            return None
+
+        def retarget(_radar) -> None:
+            previous = (self.self_trigger, self.tee_range_m, self._config_lines)
+            self.self_trigger = aimed
+            self.tee_range_m = tee_range_m
+            try:
+                self._config_lines = self._tee_relative_config_lines()
+                self._restart_radar(
+                    f"to aim the self-trigger at {tee_range_m:.3f} m ({aimed.command!r})"
+                )
+            except Exception:
+                # Keep what the board ran before; _ensure_armed restores it.
+                self.self_trigger, self.tee_range_m, self._config_lines = previous
+                logger.warning(
+                    "[IWR6843] Aiming the self-trigger at %.3f m failed; restoring %s",
+                    tee_range_m,
+                    previous[0].describe(),
+                    exc_info=True,
+                )
+                self._ensure_armed()
+
+        if not self.submit("aim self-trigger", retarget):
+            raise RuntimeError(
+                "cannot aim the self-trigger of an IWR6843 monitor that is not running"
+            )
+        return aimed
 
     def _rearm(self) -> None:
         """l3release (it stops at a frame boundary and rearms), else a restart.
@@ -1103,10 +1215,22 @@ class IWR6843CaptureMonitor:
         return True
 
     def _apply_self_trigger(self) -> None:
-        """Send ``triggerCfg`` for the configured self-trigger, if any."""
+        """Send ``triggerCfg`` for the configured self-trigger, if any.
+
+        One still waiting for the tee turns the board's trigger off instead:
+        the firmware keeps a trigger across sensorStart.
+        """
         if self.self_trigger is None:
             return
-        reply = self.radar.cmd(self.self_trigger.command, 2.0)
+        if self.self_trigger.waiting_for_tee:
+            logger.warning(
+                "[IWR6843] Self-trigger off until the setup record gives the ball range "
+                "(or pass --iwr6843-tee-m): no swing can fire it yet"
+            )
+            command = SELF_TRIGGER_OFF_COMMAND
+        else:
+            command = self.self_trigger.command
+        reply = self.radar.cmd(command, 2.0)
         if "Error" in reply or "Done" not in reply:
             raise RuntimeError(f"IWR6843 self-trigger rejected: {reply.strip()}")
 
@@ -1190,6 +1314,7 @@ class IWR6843CaptureMonitor:
             "serial_open": bool(port is not None and getattr(port, "is_open", False)),
             "dumping": self._capture_active,
             "queued": not self._events.empty(),
+            "self_trigger_waiting": self.self_trigger_waiting,
             "dump_started_at": self._capture_started_at,
             "typical_dump_s": (
                 IWR_TYPICAL_DUMP_S

@@ -43,15 +43,17 @@ noise and launch-angle benchmark at several distances
 
 - **Tape the tee** from the enclosure front face (at antenna height) to the
   ball centre, along the target line.
-- **Record the exact reading**, not a target value, and pass it as
-  `--iwr6843-tee-m` (required by the self-trigger; it overrides the setup
-  record's ball range).
+- **Record the exact reading**, not a target value. Pass it as
+  `--iwr6843-tee-m` to fix the self-trigger's aim for the session; without
+  it the setup record's ball range aims the trigger.
 - **Keep one distance per session**, and say which in anything you share.
-- **Moved the unit? Tape again and restart** with the new `--iwr6843-tee-m`.
-  The tee is read once at startup and nothing detects a move, so a stale
-  value aims the self-trigger at the wrong range: it can miss every shot.
+- **Moved the unit? Tape again and restart** with the new `--iwr6843-tee-m`,
+  or run the setup again if you rely on its ball range. Nothing detects a
+  move, so a stale tee aims the self-trigger at the wrong range: it can miss
+  every shot.
 
-The self-trigger has no tee default on the kiosk, so pass your own tee. The ball
+The self-trigger has no tee default on the kiosk: until a tape or the setup
+gives the ball range, its trigger stays off. The ball
 detector's banner may call a tee beyond 1.75 m "too far"; that is the old
 band, not a fault.
 
@@ -65,7 +67,7 @@ OpenFlight takes no typed geometry. Each input has one source:
 |---|---|
 | Antenna-face mount tilt | the enclosure's rig file (`--rig-geometry`) |
 | Antenna-center height above the hitting surface | the rig file, or the setup's radar-solved lens height |
-| Resting ball's slant range | the unit's [setup record](../reference/configuration.md#configopenflightsetupjson): a prior; each shot is ranged from its own capture. `--iwr6843-tee-m` overrides it (and the self-trigger requires it) |
+| Resting ball's slant range | the unit's [setup record](../reference/configuration.md#configopenflightsetupjson): a prior; each shot is ranged from its own capture. `--iwr6843-tee-m` overrides it. The self-trigger aims at whichever is in force |
 | Net range | the setup record; without one, 4.6 m labelled `default_not_measured`. `--iwr6843-net-m` overrides it |
 | Ball-center height | `--iwr6843-ball-height-m` (default one ball radius, a ball on the ground) |
 

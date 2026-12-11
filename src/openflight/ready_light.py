@@ -121,6 +121,8 @@ def _iwr(iwr: Mapping, now: float, red: list, amber: list) -> None:
         amber.append(("IWR6843 dumping", _left(typical, since, now)))
     elif not iwr.get("armed"):
         red.append("IWR6843 not armed yet")
+    elif iwr.get("self_trigger_waiting"):
+        red.append("IWR6843 self-trigger waiting for the ball range")
 
 
 def _size(value) -> str:

@@ -151,6 +151,10 @@ def test_amber_names_the_longest_wait():
         (_states(iwr=_iwr(worker_alive=False)), "IWR6843 radar is not running"),
         (_states(iwr=_iwr(serial_open=False)), "IWR6843 serial link is closed"),
         (_states(iwr=_iwr(armed=False)), "IWR6843 not armed yet"),
+        (
+            _states(iwr=_iwr(self_trigger_waiting=True)),
+            "IWR6843 self-trigger waiting for the ball range",
+        ),
         (_states(camera=_camera(running=False)), "camera is not running"),
         (_states(camera=_camera(latest_frame_age_s=None)), "camera frames stopped"),
         (_states(camera=_camera(latest_frame_age_s=3.0)), "camera frames stopped"),

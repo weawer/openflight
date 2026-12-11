@@ -32,18 +32,24 @@ scripts/start-kiosk.sh --debug \
 For Option B, replace `/dev/ttyAMA0` after `--radar-port` with the OPS USB serial
 device, preferably its stable `/dev/serial/by-id/...` path.
 
-Without a sound detector, start the self-trigger instead. It needs the tee
-taped from the enclosure front on the command line, because the board takes
-its trigger bin when it is configured, before the setup record is read:
+Without a sound detector, start the self-trigger instead:
 
 ```bash
 scripts/start-kiosk.sh --debug \
   --radar-port /dev/ttyAMA0 \
   --iwr6843 \
   --iwr6843-self-trigger \
-  --iwr6843-tee-m 1.575 \
   --session-location home
 ```
+
+The trigger watches the range bin just short of the ball, so it needs the
+ball's range. It takes it from the setup record's ball range: the board starts
+with its trigger off ("IWR6843 self-trigger waiting for the ball range" on
+the ready light) until the setup has one, then restarts on the new bin, which
+takes a few seconds. A later change to the ball range moves the trigger the
+same way; clearing it keeps the last aim. To fix the bin for the session
+instead, pass the tape as `--iwr6843-tee-m` (from the enclosure front); the
+setup record then no longer moves it.
 
 Without `--iwr6843-config` the self-trigger uses the wide 2 ms Hann profile
 and the sound detector the wide 3 ms one. The board-only settings
