@@ -19,7 +19,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -187,6 +187,8 @@ kld7_horizontal = None
 iwr6843_runtime = None
 # The self-trigger's S! request on the running OPS monitor's trigger (start_monitor).
 _ops_request_observer = None
+# The firmware ball detector's status poll (--iwr6843-ball-detector), None when off.
+iwr6843_setup_poller = None
 iwr6843_runtime_config: dict = {"enabled": False}
 camera_capture_runtime = None
 camera_capture_config: dict = {"enabled": False}
@@ -978,6 +980,7 @@ def _cleanup_hardware_for_shutdown() -> bool:
     if air_sensor_service:
         _run_shutdown_step("air sensor stop", air_sensor_service.stop)
     if iwr6843_runtime:
+        _run_shutdown_step("IWR6843 setup poll stop", _stop_iwr6843_setup_poller)
         _run_shutdown_step("IWR6843 stop", iwr6843_runtime.stop)
     if power_monitor:
         _run_shutdown_step("battery monitor stop", power_monitor.stop)
@@ -3652,6 +3655,35 @@ def _check_iwr6843_overrides(parser, args) -> None:
         parser.error(str(error))
     if args.iwr6843_self_trigger and args.trigger != "sound":
         parser.error("--iwr6843-self-trigger drives the OPS with S!; use --trigger sound")
+    _check_iwr6843_board_settings(parser, args)
+
+
+def _check_iwr6843_board_settings(parser, args) -> None:
+    """The board's own settings serve only the self-trigger, whose radar takes them."""
+    from .iwr6843.monitor import TEE_BAND_MAX_BINS  # pylint: disable=import-outside-toplevel
+    from .iwr6843.self_trigger import check_ball_snr  # pylint: disable=import-outside-toplevel
+
+    for flag, given in (
+        ("--iwr6843-veto-no-ball", args.iwr6843_veto_no_ball),
+        ("--iwr6843-ball-detector", args.iwr6843_ball_detector != "off"),
+        ("--iwr6843-full-capture", args.iwr6843_full_capture),
+        ("--no-iwr6843-onboard-track", not args.iwr6843_onboard_track),
+        ("--iwr6843-tee-band-bins", args.iwr6843_tee_band_bins is not None),
+        ("--iwr6843-ball-snr", args.iwr6843_ball_snr is not None),
+    ):
+        if given and not args.iwr6843_self_trigger:
+            parser.error(f"{flag} requires --iwr6843-self-trigger")
+    # "not <=" also refuses NaN.
+    bins = args.iwr6843_tee_band_bins
+    if bins is not None and not 0.0 <= bins <= TEE_BAND_MAX_BINS:
+        parser.error(f"--iwr6843-tee-band-bins must be 0..{TEE_BAND_MAX_BINS:g}")
+    if args.iwr6843_ball_snr is not None:
+        try:
+            check_ball_snr(args.iwr6843_ball_snr)
+        except ValueError as error:
+            parser.error(f"--iwr6843-ball-snr must be {str(error).split('must be ', 1)[1]}")
+    if not args.iwr6843_setup_poll_s > 0.0:
+        parser.error(f"--iwr6843-setup-poll-s must be positive, got {args.iwr6843_setup_poll_s}")
 
 
 def _resolve_iwr_mount_tilt(
@@ -3673,6 +3705,26 @@ def _resolve_iwr_mount_tilt(
     if saved is not None:
         return float(saved["configured_iwr_tilt_deg"]), "ios_companion", saved
     return float(calibration_tilt_deg), "calibration_file", None
+
+
+def _self_trigger_board_calibration(board_calibration):
+    """The board's calibration at the enclosure's startup pitch, and that pitch.
+
+    With an inclinometer the configured tilt is relative to the enclosure; the
+    board's fit needs the tilt it sits at. Set once, like every board setting:
+    a restart picks up a moved enclosure.
+    """
+    enclosure_pitch_deg = _startup_enclosure_pitch_deg()
+    if enclosure_pitch_deg is None:
+        return board_calibration, None
+    tilted = replace(board_calibration, pitch_deg=board_calibration.pitch_deg + enclosure_pitch_deg)
+    logger.info(
+        "[IWR6843] Board tilt %.2f deg: configured %.2f + enclosure %+.2f (inclinometer)",
+        tilted.pitch_deg,
+        board_calibration.pitch_deg,
+        enclosure_pitch_deg,
+    )
+    return tilted, enclosure_pitch_deg
 
 
 def init_iwr6843(
@@ -3697,6 +3749,14 @@ def init_iwr6843(
     lateral_tee_offset_m: float = 0.0,
     board_rotation_deg: float | None = None,
     self_trigger: "SelfTriggerConfig | None" = None,
+    flight: str = "net",
+    onboard_track: bool = True,
+    full_capture: bool = False,
+    ball_detector: str = "off",
+    setup_poll_s: float = 1.0,
+    tee_band_bins: float | None = None,
+    ball_snr: float | None = None,
+    veto_no_ball: bool = False,
 ) -> bool:
     """Initialize TI capture and the LCMF launch estimator.
 
@@ -3705,8 +3765,27 @@ def init_iwr6843(
 
     Without ``self_trigger`` the shared sound-gate edge on ``trigger_pin`` freezes
     the ring. With it the board's club track does, and ``start_monitor`` has the
-    OPS reader send S!; the board then gets this calibration and the capture
-    windows go on ``tee_range_m``, which the self-trigger needs.
+    OPS reader send S!; the board then gets this calibration (at the enclosure's
+    startup pitch) and the capture windows go on ``tee_range_m``, which the
+    self-trigger needs.
+
+    The board's own settings serve only the self-trigger, whose radar takes
+    them (the sound gate's serial process does not):
+
+    - ``onboard_track``: the firmware picks the track cells (l3track), else the
+      host plans them (l3sparse); ``full_capture`` transfers every stored
+      sample instead, a diagnostic mode, about 7 s per shot.
+    - ``ball_detector`` off, on or follow: on starts the firmware's placement
+      detector (the shot machine locks the ball and the kiosk gets a setup
+      banner from a ``ball status`` poll every ``setup_poll_s``); follow also
+      aims the self-trigger at the locked ball.
+    - ``tee_band_bins``: the width in range bins of the band near the ball the
+      firmware's club and ball trackers ignore (None the default, 0 off).
+    - ``ball_snr``: the ball tracker's threshold apart from the trigger's (None
+      keeps the firmware's); ``veto_no_ball`` skips the readback when the
+      board's result shows no ball flight.
+
+    ``flight`` (net, range or course) is where the host clamps ball tracks.
     """
     global iwr6843_runtime, iwr6843_runtime_config  # pylint: disable=global-statement
     for name, value in (
@@ -3720,10 +3799,33 @@ def init_iwr6843(
         raise ValueError("init_iwr6843 needs the rig's radar_height_m")
     if self_trigger is not None and tee_range_m is None:
         raise ValueError("the IWR6843 self-trigger needs the tee range")
+    from .iwr6843.setup_poll import BALL_DETECTOR_MODES  # pylint: disable=import-outside-toplevel
+
+    if ball_detector not in BALL_DETECTOR_MODES:
+        raise ValueError(
+            f"ball_detector must be one of {BALL_DETECTOR_MODES}, got {ball_detector!r}"
+        )
+    board_only = {
+        "onboard_track": not onboard_track,
+        "full_capture": full_capture,
+        "ball_detector": ball_detector != "off",
+        "tee_band_bins": tee_band_bins is not None,
+        "ball_snr": ball_snr is not None,
+        "veto_no_ball": veto_no_ball,
+    }
+    if self_trigger is None and any(board_only.values()):
+        given = ", ".join(name for name, set_ in board_only.items() if set_)
+        raise ValueError(f"{given} needs the IWR6843 self-trigger, whose board takes it")
+    # A poll from an earlier start would ask a monitor that is gone.
+    _stop_iwr6843_setup_poller()
     try:
         from .iwr6843 import Calibration, lcmf
         from .iwr6843.board_calibration import BoardCalibration
-        from .iwr6843.monitor import IWR6843CaptureMonitor, tx_order_from_config
+        from .iwr6843.monitor import (
+            TEE_BAND_DEFAULT_BINS,
+            IWR6843CaptureMonitor,
+            tx_order_from_config,
+        )
         from .iwr6843.runtime import IWR6843Runtime
 
         config_source = Path(config_path).expanduser()
@@ -3772,16 +3874,24 @@ def init_iwr6843(
         capture_factory = (
             kiosk_extensions.first("iwr_capture_monitor_factory") or IWR6843CaptureMonitor
         )
-        self_trigger_kwargs = (
-            {}
-            if self_trigger is None
-            else {
+        board_calibration = enclosure_pitch_deg = None
+        self_trigger_kwargs = {}
+        if self_trigger is not None:
+            board_calibration, enclosure_pitch_deg = _self_trigger_board_calibration(
+                BoardCalibration.from_calibration(calibration)
+            )
+            if tee_band_bins is None:
+                tee_band_bins = TEE_BAND_DEFAULT_BINS
+            self_trigger_kwargs = {
                 "self_trigger": self_trigger,
                 "tee_range_m": tee_range_m,
                 # The board's club and ball tracks run on this calibration.
-                "board_calibration": BoardCalibration.from_calibration(calibration),
+                "board_calibration": board_calibration,
+                "tee_band_bins": tee_band_bins,
+                "ball_snr": ball_snr,
+                "veto_no_ball": veto_no_ball,
+                "full_capture": full_capture,
             }
-        )
         capture_monitor = capture_factory(
             config_path=config_path,
             output_dir=output_dir,
@@ -3800,13 +3910,11 @@ def init_iwr6843(
                 "[IWR6843] Self-trigger drives the OPS with S!. Disconnect the "
                 "SEN-14262 GATE from OPS HOST_INT, or both will trigger it."
             )
-        # OPS initialization can pulse the shared sound gate. Configure TI now,
-        # but do not accept edges until the OPS trigger path is fully running.
-        capture_monitor.start(armed=False)
         iwr6843_runtime = IWR6843Runtime(
             capture_monitor=capture_monitor,
             calibration=calibration,
             net_range_m=net_range_m,
+            flight_mode=flight,
             tx_order=resolved_order,
             capture_timeout_s=capture_timeout_s,
             azimuth_offset_deg=azimuth_offset_deg,
@@ -3839,11 +3947,54 @@ def init_iwr6843(
                 **radar_config_payload,
             },
         )
+        if self_trigger is not None:
+            capture_monitor.slice_planner = (
+                None if full_capture else iwr6843_runtime.plan_sparse_cells
+            )
+        # OPS initialization can pulse the shared sound gate. Configure TI now,
+        # but do not accept edges until the OPS trigger path is fully running.
+        # trackCfg goes with the configuration: once the worker starts, only
+        # it may talk to the radar.
+        capture_monitor.start(
+            armed=False,
+            **(
+                {
+                    # Full capture or not: the tracker's limits feed the onboard result.
+                    "onboard_track_config": (
+                        iwr6843_runtime.track_config_command() if onboard_track else None
+                    )
+                }
+                if self_trigger is not None
+                else {}
+            ),
+        )
+        if ball_detector != "off":
+            _start_iwr6843_ball_detector(capture_monitor, ball_detector, setup_poll_s)
+        firmware_version = getattr(capture_monitor, "firmware_version", None)
         iwr6843_runtime_config = {
             "enabled": True,
             "estimator": lcmf.NAME,
             "antenna_layout": calibration.antennas.as_dict(),
             "self_trigger": self_trigger.command if self_trigger is not None else None,
+            # What the board reported at start; None for firmware without "version".
+            "firmware": asdict(firmware_version) if firmware_version is not None else None,
+            "flight": flight,
+            # The board's own settings: None without the self-trigger, whose board takes them.
+            "onboard_tracking": (
+                capture_monitor.onboard_tracking if self_trigger is not None else None
+            ),
+            "full_capture": full_capture,
+            "ball_detector": ball_detector,
+            "tee_band_bins": tee_band_bins,
+            "ball_snr": ball_snr,
+            "veto_no_ball": veto_no_ball,
+            "board_calibration": (
+                board_calibration.to_dict() if board_calibration is not None else None
+            ),
+            "board_tilt_deg": board_calibration.pitch_deg
+            if board_calibration is not None
+            else None,
+            "board_tilt_enclosure_pitch_deg": enclosure_pitch_deg,
             "tee_range_status": (
                 "configured"
                 if tee_range_m is not None
@@ -3894,6 +4045,58 @@ def init_iwr6843(
         return False
 
 
+def _start_iwr6843_ball_detector(capture_monitor, mode: str, setup_poll_s: float) -> None:
+    """Turn the firmware's placement detector on and start the setup poll.
+
+    ``ball cfg`` goes through the worker's job queue, as every command after
+    start must. A firmware without the detector fails the job, not startup:
+    the poll is then never started and the kiosk sees the detector as off.
+    """
+    global iwr6843_setup_poller  # pylint: disable=global-statement
+    from .iwr6843.setup_poll import (  # pylint: disable=import-outside-toplevel
+        SetupPoller,
+        setup_payload,
+    )
+
+    poller = SetupPoller(
+        capture_monitor.submit,
+        lambda payload: socketio.emit("iwr_setup", payload),
+        interval_s=setup_poll_s,
+    )
+
+    def enable(radar) -> None:
+        try:
+            radar.configure_ball(True, mode == "follow")
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning("[IWR6843] Ball detector not enabled (%s): no setup banner", exc)
+            socketio.emit("iwr_setup", setup_payload(None, error=str(exc), enabled=False))
+            return
+        logger.info("[IWR6843] Ball detector on (%s); setup poll every %.1fs", mode, setup_poll_s)
+        poller.start()
+
+    iwr6843_setup_poller = poller
+    capture_monitor.submit("ball-cfg", enable)
+    # A restart that rearms the board (a failed capture left it stopped) runs
+    # sensorStart again, which drops ball cfg: send it again.
+    capture_monitor.add_restart_hook(enable)
+
+
+def _stop_iwr6843_setup_poller() -> None:
+    global iwr6843_setup_poller  # pylint: disable=global-statement
+    if iwr6843_setup_poller is not None:
+        iwr6843_setup_poller.stop()
+        iwr6843_setup_poller = None
+
+
+def _iwr6843_setup_status() -> dict:
+    """What a connecting client should show: the last poll, or the detector off."""
+    from .iwr6843.setup_poll import setup_payload  # pylint: disable=import-outside-toplevel
+
+    if iwr6843_setup_poller is not None and iwr6843_setup_poller.latest is not None:
+        return iwr6843_setup_poller.latest
+    return setup_payload(None, enabled=iwr6843_setup_poller is not None)
+
+
 def _iwr6843_startup_recovery(error: object) -> str:
     """Translate a known TI initialization failure into operator guidance."""
     normalized_error = str(error or "").casefold()
@@ -3903,6 +4106,40 @@ def _iwr6843_startup_recovery(error: object) -> str:
             "cable, then relaunch OpenFlight."
         )
     return "Check the TI radar USB and power connections, then relaunch OpenFlight."
+
+
+def _enclosure_pitch_change_deg(snapshot) -> float:
+    """How far the enclosure is pitched from the rig's expected LIS3DH pitch:
+    what a shot adds to the configured IWR tilt."""
+    expected_pitch = (_expected_inclinometer_orientation() or {}).get("pitch_deg") or 0.0
+    return float(snapshot.calibrated_pitch_deg) - float(expected_pitch)
+
+
+def _startup_enclosure_pitch_deg() -> float | None:
+    """The enclosure's stable pitch change as the IWR starts, None without one."""
+    if inclinometer_service is None:
+        return None
+    selection = inclinometer_service.snapshot_for_impact(time.time())
+    if selection.snapshot is None:
+        logger.warning(
+            "[IWR6843] Inclinometer not stable at startup (%s): the board keeps the "
+            "configured tilt; shots are still corrected",
+            selection.status,
+        )
+        return None
+    return _enclosure_pitch_change_deg(selection.snapshot)
+
+
+def _print_iwr6843_effective_tilt() -> None:
+    """The IWR's configured and current tilt, once both have started."""
+    if iwr6843_runtime is None or inclinometer_service is None:
+        return
+    selection = inclinometer_service.snapshot_for_impact(time.time())
+    if selection.snapshot is None:
+        return
+    configured_tilt = math.degrees(iwr6843_runtime.calibration.tilt_rad)
+    effective_tilt = configured_tilt + _enclosure_pitch_change_deg(selection.snapshot)
+    print(f"IWR6843 tilt: configured {configured_tilt:.2f}deg, effective {effective_tilt:.2f}deg")
 
 
 def init_inclinometer(
@@ -3965,14 +4202,6 @@ def init_inclinometer(
             f"(raw pitch {snapshot.raw_pitch_deg:+.2f}deg, "
             f"calibrated {snapshot.calibrated_pitch_deg:+.2f}deg)"
         )
-        if iwr6843_runtime is not None:
-            configured_tilt = math.degrees(iwr6843_runtime.calibration.tilt_rad)
-            expected_pitch = (_expected_inclinometer_orientation() or {}).get("pitch_deg") or 0.0
-            effective_tilt = configured_tilt + (snapshot.calibrated_pitch_deg - expected_pitch)
-            print(
-                f"IWR6843 tilt: configured {configured_tilt:.2f}deg, "
-                f"effective {effective_tilt:.2f}deg"
-            )
         return True
     except Exception as error:  # pylint: disable=broad-exception-caught
         if service is not None:
@@ -4789,6 +5018,12 @@ def handle_get_air_conditions():
 def handle_disconnect():
     """Handle client disconnection."""
     print("Client disconnected")
+
+
+@socketio.on("get_iwr_setup")
+def handle_get_iwr_setup():
+    """Send the latest TI setup guidance (ball range and placement advice)."""
+    socketio.emit("iwr_setup", _iwr6843_setup_status())
 
 
 @socketio.on("get_trigger_status")
@@ -10115,7 +10350,11 @@ def build_parser():
 
     # Lazy: the iwr6843 package pulls in the estimator stack.
     from .iwr6843.calibration import MIN_TEE_RANGE_M  # pylint: disable=import-outside-toplevel
-    from .iwr6843.monitor import DEFAULT_IWR6843_CONFIG  # pylint: disable=import-outside-toplevel
+    from .iwr6843.monitor import (  # pylint: disable=import-outside-toplevel
+        DEFAULT_IWR6843_CONFIG,
+        TEE_BAND_DEFAULT_BINS,
+    )
+    from .iwr6843.setup_poll import BALL_DETECTOR_MODES  # pylint: disable=import-outside-toplevel
 
     parser = argparse.ArgumentParser(description="OpenFlight UI Server")
     parser.add_argument("--port", "-p", help="Serial port for radar")
@@ -10505,6 +10744,66 @@ def build_parser():
         default=None,
         help="Club target threshold as a multiple of the firmware's running "
         "noise floor, at least 1 (default: 1). Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-veto-no-ball",
+        action="store_true",
+        help="Skip the IWR readback when the firmware's shot result shows no ball flight "
+        "(raking a ball over, a waggle), and rearm at once. Off by default: the firmware's "
+        "ball tracker still misses real balls. Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-ball-detector",
+        choices=BALL_DETECTOR_MODES,
+        default="off",
+        help="Firmware ball-placement detector: on locks the ball for the onboard shot "
+        "machine and drives the kiosk setup banner; follow also aims the self-trigger at "
+        "the locked ball; off leaves the configured tee bin (default: off). The banner's "
+        "poll holds the radar's serial port about once a second. Requires "
+        "--iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-setup-poll-s",
+        type=float,
+        default=1.0,
+        help="Seconds between ball status polls for the setup banner (default: 1.0)",
+    )
+    parser.add_argument(
+        "--iwr6843-full-capture",
+        action="store_true",
+        help="Transfer all IWR samples instead of selected cells, for diagnosis "
+        "(about 7 seconds per shot on the default profile). Requires "
+        "--iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--no-iwr6843-onboard-track",
+        dest="iwr6843_onboard_track",
+        action="store_false",
+        help="Plan track cells on the Pi (l3sparse) even when the firmware can do it "
+        "(l3track). Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-tee-band-bins",
+        type=float,
+        default=None,
+        help="Width in range bins of the tee band the club and ball trackers ignore, "
+        f"placed on the noisiest bins near the tee (default: {TEE_BAND_DEFAULT_BINS:g}; "
+        "0 = off; experimental). Requires --iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-ball-snr",
+        type=float,
+        default=None,
+        help="Ball tracker's target threshold as a multiple of its noise floor, 1..1e6, "
+        "separate from --iwr6843-self-trigger-snr (default: the firmware's, 1). Requires "
+        "--iwr6843-self-trigger",
+    )
+    parser.add_argument(
+        "--iwr6843-flight",
+        choices=["net", "range", "course"],
+        default="net",
+        help="net clamps ball tracks at the net. range or course keeps returns past it "
+        "(default: net)",
     )
     parser.add_argument(
         "--iwr6843-tee-m",
@@ -10981,6 +11280,19 @@ def main():
 
     kiosk_extensions.call_all("after_camera_setup")
 
+    # Before the IWR: the self-trigger's board starts at the enclosure's pitch.
+    if args.inclinometer:
+        startup_status.start("inclinometer", "Connecting inclinometer")
+        if not init_inclinometer(
+            bus_number=args.inclinometer_bus,
+            address=args.inclinometer_address,
+            mount_file=args.lis3dh_mount_file,
+        ):
+            print("WARNING: Inclinometer unavailable; continuing without tilt correction")
+            startup_status.skip("inclinometer", "Inclinometer unavailable; continuing")
+        else:
+            startup_status.ready("inclinometer", "Inclinometer connected")
+
     if args.iwr6843:
         startup_status.start("ti", "Connecting TI radar")
         iwr_output_dir = (
@@ -11019,6 +11331,14 @@ def main():
             lateral_tee_offset_m=_rig_tee_lateral_offset_m(),
             board_rotation_deg=enclosure.iwr_board_rotation_deg,
             self_trigger=args.iwr6843_self_trigger_config,
+            flight=args.iwr6843_flight,
+            onboard_track=args.iwr6843_onboard_track,
+            full_capture=args.iwr6843_full_capture,
+            ball_detector=args.iwr6843_ball_detector,
+            setup_poll_s=args.iwr6843_setup_poll_s,
+            tee_band_bins=args.iwr6843_tee_band_bins,
+            ball_snr=args.iwr6843_ball_snr,
+            veto_no_ball=args.iwr6843_veto_no_ball,
         ):
             print(
                 "IWR6843 enabled (LCMF launch angle, "
@@ -11026,6 +11346,7 @@ def main():
             )
             if iwr_save_dumps:
                 print(f"IWR6843 raw dumps saved to: {iwr_output_dir}")
+            _print_iwr6843_effective_tilt()
             startup_status.ready("ti", "TI radar connected")
         elif iwr_optional := kiosk_extensions.first("iwr_optional"):
             startup_status.skip("ti", f"Distance radar unavailable; {iwr_optional}")
@@ -11048,18 +11369,6 @@ def main():
             "range; a nearer net can enter the ball gates",
             net["net_range_m"],
         )
-
-    if args.inclinometer:
-        startup_status.start("inclinometer", "Connecting inclinometer")
-        if not init_inclinometer(
-            bus_number=args.inclinometer_bus,
-            address=args.inclinometer_address,
-            mount_file=args.lis3dh_mount_file,
-        ):
-            print("WARNING: Inclinometer unavailable; continuing without tilt correction")
-            startup_status.skip("inclinometer", "Inclinometer unavailable; continuing")
-        else:
-            startup_status.ready("inclinometer", "Inclinometer connected")
 
     if args.no_air_sensor:
         air_sensor_runtime_config.update(reason=AIR_SENSOR_DISABLED_REASON)

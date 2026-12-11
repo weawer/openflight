@@ -305,17 +305,9 @@ def _isolate_iwr_globals(monkeypatch):
     monkeypatch.setattr(server, "iwr6843_setup_poller", None)
 
 
-def _kiosk_tilt_flag(argv):
-    """--iwr6843-tilt-deg as the kiosk parses it (#397)."""
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    server._add_iwr6843_tilt_argument(parser)
-    return parser.parse_args(argv).iwr6843_tilt_deg
-
-
-def test_a_kiosk_started_without_the_tilt_flag_uses_the_saved_phone_tilt(monkeypatch, tmp_path):
-    """#397: the flag defaulted to 10, so the phone's saved tilt was never used."""
+def test_an_iwr_started_without_a_tilt_uses_the_saved_phone_tilt(monkeypatch, tmp_path):
+    """#397: a tilt that was always given meant the phone's saved tilt was never used.
+    The kiosk's tilt comes from the rig file; without one, the phone's record wins."""
     path = tmp_path / "orientation.json"
     path.write_text(
         json.dumps(
@@ -330,40 +322,20 @@ def test_a_kiosk_started_without_the_tilt_flag_uses_the_saved_phone_tilt(monkeyp
     _isolate_iwr_globals(monkeypatch)
     monkeypatch.setattr(server, "PHONE_ORIENTATION_CALIBRATION_PATH", path)
 
-    _restart_iwr6843(monkeypatch, tmp_path, tilt_deg=_kiosk_tilt_flag([]))
+    _restart_iwr6843(monkeypatch, tmp_path)
 
     assert server.iwr6843_runtime_config["tilt_source"] == "ios_companion"
     assert server.iwr6843_runtime_config["tilt_deg"] == pytest.approx(11.75)
 
 
-def test_a_kiosk_started_without_the_tilt_flag_or_a_phone_uses_the_calibration_file(
+def test_an_iwr_started_without_a_tilt_or_a_phone_uses_the_calibration_file(
     monkeypatch, tmp_path
 ):
-    """#397: with no phone record the calibration file's tilt_deg (10.4 here), not 10."""
+    """#397: with no phone record the calibration file's tilt_deg (10.4 here)."""
     _isolate_iwr_globals(monkeypatch)
     monkeypatch.setattr(server, "PHONE_ORIENTATION_CALIBRATION_PATH", tmp_path / "none.json")
 
-    _restart_iwr6843(monkeypatch, tmp_path, tilt_deg=_kiosk_tilt_flag([]))
+    _restart_iwr6843(monkeypatch, tmp_path)
 
     assert server.iwr6843_runtime_config["tilt_source"] == "calibration_file"
     assert server.iwr6843_runtime_config["tilt_deg"] == pytest.approx(10.4)
-
-
-def test_the_tilt_flag_still_wins_when_given(monkeypatch, tmp_path):
-    _isolate_iwr_globals(monkeypatch)
-    monkeypatch.setattr(server, "PHONE_ORIENTATION_CALIBRATION_PATH", tmp_path / "none.json")
-
-    _restart_iwr6843(monkeypatch, tmp_path, tilt_deg=_kiosk_tilt_flag(["--iwr6843-tilt-deg", "8"]))
-
-    assert server.iwr6843_runtime_config["tilt_source"] == "command_line"
-    assert server.iwr6843_runtime_config["tilt_deg"] == pytest.approx(8.0)
-
-
-def test_the_tilt_flag_help_names_the_fallback_order():
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    server._add_iwr6843_tilt_argument(parser)
-    help_text = " ".join(parser.format_help().split())
-    assert "phone" in help_text and "calibration file" in help_text
-    assert "default: 10" not in help_text

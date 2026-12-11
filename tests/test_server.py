@@ -7259,3 +7259,453 @@ class TestSelfTriggerArming:
 
         assert "observer" not in events[: events.index("armed")]
         assert server_module._ops_request_observer is None
+
+
+class TestSelfTriggerBoardSettings:
+    """The board's own settings reach the self-trigger's monitor, and only it."""
+
+    @staticmethod
+    def _init(
+        monkeypatch,
+        tmp_path,
+        *,
+        self_trigger=True,
+        emitted=None,
+        hooks=None,
+        keep_poller=False,
+        **kwargs,
+    ):
+        from openflight.iwr6843.monitor import SelfTriggerConfig
+
+        captured = {"submitted": []}
+        calibration = Calibration.identity()
+        calibration.tilt_rad = math.radians(10.0)
+        restart_hooks = [] if hooks is None else hooks
+
+        class FakeCaptureMonitor:
+            def __init__(self, **init_kwargs):
+                captured.update(init_kwargs)
+                self.port = "/dev/ttyUSB0"
+                self.onboard_tracking = True
+                self.slice_planner = None
+
+            def start(self, *, armed=True, **start_kwargs):
+                captured["armed"] = armed
+                captured["start"] = start_kwargs
+
+            def submit(self, name, job):
+                captured["submitted"].append((name, job))
+                return True
+
+            def add_restart_hook(self, hook):
+                restart_hooks.append(hook)
+
+            def stop(self):
+                return None
+
+        monkeypatch.setattr(Calibration, "load", lambda _path: calibration)
+        monkeypatch.setattr("openflight.iwr6843.monitor.IWR6843CaptureMonitor", FakeCaptureMonitor)
+        monkeypatch.setattr("openflight.iwr6843.monitor.tx_order_from_config", lambda _p: "normal")
+        monkeypatch.setattr(
+            server_module, "PHONE_ORIENTATION_CALIBRATION_PATH", tmp_path / "no-phone.json"
+        )
+        monkeypatch.setattr(server_module, "camera_capture_runtime", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", None)
+        monkeypatch.setattr(server_module, "iwr6843_runtime_config", {"enabled": False})
+        if not keep_poller:  # a second start sees the first one's poll
+            monkeypatch.setattr(server_module, "iwr6843_setup_poller", None)
+        if emitted is not None:
+            monkeypatch.setattr(
+                server_module.socketio,
+                "emit",
+                lambda event, payload: emitted.append((event, payload)),
+            )
+        config_path = tmp_path / "snapshot.cfg"
+        calibration_path = tmp_path / "cal.json"
+        config_path.write_text("profileCfg 0\n", encoding="utf-8")
+        calibration_path.write_text("{}", encoding="utf-8")
+        ok = server_module.init_iwr6843(
+            port="/dev/ttyUSB0",
+            config_path=str(config_path),
+            calibration_path=str(calibration_path),
+            output_dir=tmp_path,
+            trigger_pin=17,
+            tee_range_m=1.602,
+            net_range_m=4.6,
+            tx_order="auto",
+            capture_timeout_s=12.0,
+            radar_height_m=0.05,
+            self_trigger=SelfTriggerConfig(tee_bin=36, snr=1.0) if self_trigger else None,
+            **kwargs,
+        )
+        return ok, captured
+
+    @staticmethod
+    def _enclosure_at(monkeypatch, pitch_deg, *, expected_pitch_deg=None):
+        """An inclinometer already running at startup, stable at ``pitch_deg`` (None:
+        moving), on a rig whose LIS3DH reads ``expected_pitch_deg`` when level."""
+        from openflight.inclinometer import OrientationSnapshot, SnapshotSelection
+
+        snapshot = (
+            None
+            if pitch_deg is None
+            else OrientationSnapshot(
+                timestamp=1.0,
+                x_g=0.0,
+                y_g=0.0,
+                z_g=1.0,
+                gravity_g=1.0,
+                raw_pitch_deg=pitch_deg,
+                calibrated_pitch_deg=pitch_deg,
+                pitch_std_deg=0.05,
+                sample_count=8,
+            )
+        )
+        selection = SnapshotSelection(
+            snapshot=snapshot, status="stable" if snapshot else "moving", age_s=0.1
+        )
+        monkeypatch.setattr(
+            server_module,
+            "inclinometer_service",
+            SimpleNamespace(snapshot_for_impact=lambda _t: selection),
+        )
+        monkeypatch.setattr(
+            server_module,
+            "_expected_inclinometer_orientation",
+            lambda: None if expected_pitch_deg is None else {"pitch_deg": expected_pitch_deg},
+        )
+
+    def test_the_board_gets_the_hosts_calibration_and_the_tee_windows(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        ok, captured = self._init(monkeypatch, tmp_path)
+
+        assert ok
+        assert captured["self_trigger"].command == "triggerCfg 36 1.0 1"
+        assert captured["tee_range_m"] == 1.602
+        board = captured["board_calibration"]
+        assert board.pitch_deg == pytest.approx(10.0)
+        assert board.radar_height_m == pytest.approx(0.05)
+        config = server_module.iwr6843_runtime_config
+        assert set(config["board_calibration"]) >= {"pitch_deg", "elem_phase_rad", "elem_gain"}
+        assert config["board_tilt_deg"] == pytest.approx(10.0)
+        assert config["board_tilt_enclosure_pitch_deg"] is None
+        assert config["self_trigger"] == "triggerCfg 36 1.0 1"
+        assert captured["armed"] is False
+
+    def test_the_board_starts_at_the_enclosures_pitch_change(self, monkeypatch, tmp_path):
+        """With an inclinometer the configured tilt is relative to the enclosure;
+        the board's fit needs the enclosure's pitch change on top, measured from
+        the rig's expected LIS3DH pitch as every shot's correction is."""
+        self._enclosure_at(monkeypatch, 5.0, expected_pitch_deg=3.0)
+        _ok, captured = self._init(monkeypatch, tmp_path)
+
+        assert captured["board_calibration"].pitch_deg == pytest.approx(12.0)
+        config = server_module.iwr6843_runtime_config
+        assert config["board_tilt_deg"] == pytest.approx(12.0)
+        assert config["board_tilt_enclosure_pitch_deg"] == pytest.approx(2.0)
+        # the host's calibration keeps the configured tilt; shots add their own pitch
+        assert math.degrees(server_module.iwr6843_runtime.calibration.tilt_rad) == pytest.approx(
+            10.0
+        )
+
+    def test_a_rig_without_an_expected_pitch_adds_the_whole_pitch(self, monkeypatch, tmp_path):
+        self._enclosure_at(monkeypatch, 2.0)
+        _ok, captured = self._init(monkeypatch, tmp_path)
+
+        assert captured["board_calibration"].pitch_deg == pytest.approx(12.0)
+
+    def test_an_unsteady_enclosure_leaves_the_configured_tilt(self, monkeypatch, tmp_path):
+        self._enclosure_at(monkeypatch, None, expected_pitch_deg=3.0)
+        _ok, captured = self._init(monkeypatch, tmp_path)
+
+        assert captured["board_calibration"].pitch_deg == pytest.approx(10.0)
+        assert server_module.iwr6843_runtime_config["board_tilt_enclosure_pitch_deg"] is None
+
+    def test_defaults_tee_band_on_ball_snr_and_veto_to_the_firmware(self, monkeypatch, tmp_path):
+        from openflight.iwr6843.monitor import TEE_BAND_DEFAULT_BINS
+
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        _ok, captured = self._init(monkeypatch, tmp_path)
+
+        assert captured["tee_band_bins"] == TEE_BAND_DEFAULT_BINS
+        assert captured["ball_snr"] is None
+        assert captured["veto_no_ball"] is False
+        assert captured["full_capture"] is False
+        config = server_module.iwr6843_runtime_config
+        assert (config["tee_band_bins"], config["ball_snr"], config["veto_no_ball"]) == (
+            TEE_BAND_DEFAULT_BINS,
+            None,
+            False,
+        )
+
+    def test_explicit_board_settings_reach_the_monitor(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        _ok, captured = self._init(
+            monkeypatch, tmp_path, tee_band_bins=0.0, ball_snr=4.5, veto_no_ball=True
+        )
+
+        assert (captured["tee_band_bins"], captured["ball_snr"], captured["veto_no_ball"]) == (
+            0.0,
+            4.5,
+            True,
+        )
+
+    def test_the_board_tracks_unless_told_not_to(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        _ok, tracked = self._init(monkeypatch, tmp_path)
+        assert tracked["start"]["onboard_track_config"].startswith("trackCfg")
+        assert server_module.iwr6843_runtime_config["onboard_tracking"] is True
+        planner = server_module.iwr6843_runtime.capture_monitor.slice_planner
+        assert planner == server_module.iwr6843_runtime.plan_sparse_cells
+
+        _ok, host_planned = self._init(monkeypatch, tmp_path, onboard_track=False)
+        assert host_planned["start"]["onboard_track_config"] is None
+
+    def test_a_full_capture_plans_no_cells(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        _ok, captured = self._init(monkeypatch, tmp_path, full_capture=True)
+
+        assert captured["full_capture"] is True
+        assert server_module.iwr6843_runtime.capture_monitor.slice_planner is None
+
+    def test_the_flight_mode_reaches_the_runtime(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        self._init(monkeypatch, tmp_path, self_trigger=False, flight="range")
+
+        assert server_module.iwr6843_runtime.flight_mode == "range"
+        assert server_module.iwr6843_runtime_config["flight"] == "range"
+
+    def test_the_sound_gate_capture_gets_no_board_settings(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        _ok, captured = self._init(monkeypatch, tmp_path, self_trigger=False)
+
+        for key in ("self_trigger", "board_calibration", "tee_band_bins", "veto_no_ball"):
+            assert key not in captured, key
+        assert captured["start"] == {}
+        config = server_module.iwr6843_runtime_config
+        assert config["onboard_tracking"] is None
+        assert config["board_calibration"] is None
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"onboard_track": False},
+            {"full_capture": True},
+            {"ball_detector": "on"},
+            {"tee_band_bins": 6.0},
+            {"ball_snr": 2.0},
+            {"veto_no_ball": True},
+        ],
+    )
+    def test_board_settings_without_the_self_trigger_are_refused(
+        self, monkeypatch, tmp_path, kwargs
+    ):
+        with pytest.raises(ValueError, match="needs the IWR6843 self-trigger"):
+            self._init(monkeypatch, tmp_path, self_trigger=False, **kwargs)
+
+    def test_an_unknown_ball_detector_mode_is_refused(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="ball_detector"):
+            self._init(monkeypatch, tmp_path, ball_detector="sometimes")
+
+    def test_the_ball_detector_off_starts_no_poll(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        hooks = []
+        _ok, captured = self._init(monkeypatch, tmp_path, hooks=hooks)
+
+        assert captured["submitted"] == []
+        assert hooks == []
+        assert server_module.iwr6843_setup_poller is None
+        assert server_module._iwr6843_setup_status()["enabled"] is False
+
+    @pytest.mark.parametrize(("mode", "follow"), [("on", False), ("follow", True)])
+    def test_the_ball_detector_is_enabled_through_the_job_queue(
+        self, monkeypatch, tmp_path, mode, follow
+    ):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        emitted, hooks = [], []
+        _ok, captured = self._init(
+            monkeypatch, tmp_path, emitted=emitted, hooks=hooks, ball_detector=mode, setup_poll_s=0.5
+        )
+        try:
+            assert [name for name, _ in captured["submitted"]] == ["ball-cfg"]
+            poller = server_module.iwr6843_setup_poller
+            assert poller is not None and not poller.running, "the poll waits for ball cfg"
+            assert poller.interval_s == 0.5
+            configured = []
+            radar = SimpleNamespace(
+                configure_ball=lambda enable, fol: configured.append((enable, fol))
+            )
+            captured["submitted"][0][1](radar)
+            assert configured == [(True, follow)]
+            assert poller.running
+            assert server_module.iwr6843_runtime_config["ball_detector"] == mode
+            status = server_module._iwr6843_setup_status()
+            assert status["enabled"] is True and status["state"] == "off"
+            poller.poll(
+                SimpleNamespace(
+                    ball_status=lambda: (
+                        "ball state=locked follow=0 bin=34 ratio=8 confidence=0.9 delta=1 "
+                        "background=1 age=1 locks=1 releases=0 reason=none window=20+53\nDone\n"
+                    )
+                )
+            )
+            assert emitted[-1][0] == "iwr_setup" and emitted[-1][1]["label"] == "ideal"
+            assert server_module._iwr6843_setup_status() is poller.latest
+            # a restart that rearms the board (sensorStart drops ball cfg) sends it again
+            assert len(hooks) == 1
+            hooks[0](radar)
+            assert configured == [(True, follow), (True, follow)]
+        finally:
+            server_module._stop_iwr6843_setup_poller()
+
+    def test_a_ball_detector_the_firmware_refuses_is_reported_off(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        emitted = []
+        _ok, captured = self._init(monkeypatch, tmp_path, emitted=emitted, ball_detector="on")
+        try:
+
+            def refuse(enable, follow):
+                del enable, follow
+                raise RuntimeError("ball cfg: not recognized")
+
+            captured["submitted"][0][1](SimpleNamespace(configure_ball=refuse))
+            assert not server_module.iwr6843_setup_poller.running
+            assert emitted[-1][0] == "iwr_setup"
+            assert emitted[-1][1]["enabled"] is False
+            assert "not recognized" in emitted[-1][1]["error"]
+        finally:
+            server_module._stop_iwr6843_setup_poller()
+
+    def test_a_restarted_iwr_stops_the_previous_poll(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(server_module, "inclinometer_service", None)
+        self._init(monkeypatch, tmp_path, ball_detector="on")
+        stopped = []
+        server_module.iwr6843_setup_poller.stop = lambda: stopped.append(True)
+
+        self._init(monkeypatch, tmp_path, keep_poller=True)
+
+        assert stopped == [True]
+        assert server_module.iwr6843_setup_poller is None
+
+    def test_get_iwr_setup_replies_with_the_latest_status(self, monkeypatch):
+        emitted = []
+        monkeypatch.setattr(
+            server_module.socketio, "emit", lambda event, payload: emitted.append((event, payload))
+        )
+        monkeypatch.setattr(server_module, "iwr6843_setup_poller", None)
+        server_module.handle_get_iwr_setup()
+        assert emitted[0][0] == "iwr_setup"
+        assert emitted[0][1]["enabled"] is False and emitted[0][1]["state"] == "off"
+
+        latest = {"enabled": True, "state": "locked", "label": "far"}
+        monkeypatch.setattr(
+            server_module, "iwr6843_setup_poller", SimpleNamespace(latest=latest, running=True)
+        )
+        server_module.handle_get_iwr_setup()
+        assert emitted[-1] == ("iwr_setup", latest)
+
+    def test_shutdown_stops_the_setup_poll(self, monkeypatch):
+        stopped = []
+        monkeypatch.setattr(
+            server_module,
+            "iwr6843_setup_poller",
+            SimpleNamespace(stop=lambda: stopped.append("poll")),
+        )
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime", SimpleNamespace(stop=lambda: stopped.append("iwr"))
+        )
+        monkeypatch.setattr(server_module, "shutdown_cleanup_started", False)
+        for name in (
+            "kld7_vertical",
+            "kld7_horizontal",
+            "inclinometer_service",
+            "air_sensor_service",
+            "power_monitor",
+            "camera_capture_runtime",
+            "ble_publisher",
+        ):
+            monkeypatch.setattr(server_module, name, None, raising=False)
+        monkeypatch.setattr(server_module, "stop_monitor", lambda: None)
+        monkeypatch.setattr(server_module, "sim_connectors", [], raising=False)
+
+        server_module._cleanup_hardware_for_shutdown()
+
+        assert stopped[:2] == ["poll", "iwr"]
+        assert server_module.iwr6843_setup_poller is None
+
+
+class TestSelfTriggerBoardCli:
+    """The board-only flags need the self-trigger and sane values."""
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--iwr6843-veto-no-ball"], "--iwr6843-veto-no-ball requires --iwr6843-self-trigger"),
+            (["--iwr6843-ball-detector", "on"], "--iwr6843-ball-detector requires"),
+            (["--iwr6843-full-capture"], "--iwr6843-full-capture requires"),
+            (["--no-iwr6843-onboard-track"], "--no-iwr6843-onboard-track requires"),
+            (["--iwr6843-tee-band-bins", "4"], "--iwr6843-tee-band-bins requires"),
+            (["--iwr6843-ball-snr", "4"], "--iwr6843-ball-snr requires"),
+            (
+                ["--iwr6843-self-trigger", "--iwr6843-tee-m", "1.6", "--iwr6843-tee-band-bins", "99"],
+                "--iwr6843-tee-band-bins must be 0..",
+            ),
+            (
+                ["--iwr6843-self-trigger", "--iwr6843-tee-m", "1.6", "--iwr6843-ball-snr", "0.5"],
+                "--iwr6843-ball-snr must be 1..",
+            ),
+            (["--iwr6843-setup-poll-s", "0"], "--iwr6843-setup-poll-s must be positive"),
+        ],
+    )
+    def test_cli_refuses_board_settings_that_cannot_work(
+        self, monkeypatch, tmp_path, capsys, argv, message
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            _run_main(monkeypatch, tmp_path, *argv)
+
+        assert exc_info.value.code == 2
+        assert message in capsys.readouterr().err
+
+    def test_cli_board_settings_reach_init(self, monkeypatch, tmp_path):
+        received = _run_main(
+            monkeypatch,
+            tmp_path,
+            "--iwr6843-self-trigger",
+            "--iwr6843-tee-m",
+            "1.6",
+            "--iwr6843-veto-no-ball",
+            "--iwr6843-ball-detector",
+            "follow",
+            "--iwr6843-setup-poll-s",
+            "2",
+            "--iwr6843-full-capture",
+            "--no-iwr6843-onboard-track",
+            "--iwr6843-tee-band-bins",
+            "4",
+            "--iwr6843-ball-snr",
+            "3",
+            "--iwr6843-flight",
+            "range",
+        )
+
+        assert received["veto_no_ball"] is True
+        assert received["ball_detector"] == "follow"
+        assert received["setup_poll_s"] == 2.0
+        assert received["full_capture"] is True
+        assert received["onboard_track"] is False
+        assert received["tee_band_bins"] == 4.0
+        assert received["ball_snr"] == 3.0
+        assert received["flight"] == "range"
+
+    def test_cli_defaults_leave_the_board_settings_to_init(self, monkeypatch, tmp_path):
+        received = _run_main(monkeypatch, tmp_path)
+
+        assert received["ball_detector"] == "off"
+        assert received["onboard_track"] is True
+        assert received["full_capture"] is False
+        assert received["tee_band_bins"] is None
+        assert received["ball_snr"] is None
+        assert received["veto_no_ball"] is False
+        assert received["flight"] == "net"
