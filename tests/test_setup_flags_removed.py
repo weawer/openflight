@@ -1,5 +1,7 @@
 """The setup record is the only way the box, aim, ball range, net and scene reach the kiosk:
-the old setup flags are refused, and the device and unit flags still parse."""
+the old setup flags are refused, and the device and unit flags still parse. The tee and net
+tapes (--iwr6843-tee-m, --iwr6843-net-m) are back as overrides of the record; see
+TestSetupRecordAndRangeOverrides in test_server.py."""
 
 from __future__ import annotations
 
@@ -17,7 +19,6 @@ REMOVED = [
     ("--target-line-status", "set"),
     ("--camera-capture-horizontal-offset-deg", "-2.4"),
     ("--iwr6843-azimuth-offset-deg", "-2.4"),
-    ("--iwr6843-tee-m", "2.2"),
     ("--iwr6843-tee-prior-m", "2.2"),
     ("--iwr6843-tee-prior-uncertainty-m", "0.1"),
     ("--iwr6843-tee-prior-source", "camera_size_coarse"),
@@ -25,7 +26,6 @@ REMOVED = [
     ("--iwr6843-tee-range-source", "qualified_static_iwr"),
     ("--iwr6843-tee-range-candidate", "c1"),
     ("--tee-side-offset-m", "0.05"),
-    ("--iwr6843-net-m", "4.0"),
     ("--net-range-m", "4.0"),
     ("--iwr6843-net-range-source", "empty_static_capture"),
     ("--solved-camera-height-m", "0.4"),
