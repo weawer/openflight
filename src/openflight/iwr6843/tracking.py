@@ -1047,24 +1047,94 @@ def detection_peaks(
     return _detections(power, geo, max_range_m=max_range_m, gates_m=gates_m)
 
 
-def find_ball_from_power(  # pylint: disable=too-many-arguments
+def find_ball_from_power(
     power: np.ndarray,
     geo: Geometry,
     *,
+    iterations: int = 2500,
+    seed: int = 1,
     max_range_m: float | None = None,
     min_ball_ms: float = FAST_TRACK_MS,
     gates_m: tuple[tuple[float, float], ...] = BALL_GATES_M,
     speed_bounds_ms: tuple[float, float] = SPEED_BOUNDS_MS,
     time_window_s: tuple[float, float] | None = None,
 ) -> BallTrack | None:
-    """``find_ball`` on residual power ``[frames * loops, bins]`` already summed,
-    e.g. the sparse readback's cells (``sparse.SparseSummary.power``)."""
-    return search_ball_from_power(
-        power,
-        geo,
-        max_range_m=max_range_m,
-        min_ball_ms=min_ball_ms,
-        gates_m=gates_m,
-        speed_bounds_ms=speed_bounds_ms,
-        time_window_s=time_window_s,
-    ).track
+    """RANSAC a range walk from residual power ``[frames * loops, bins]``.
+
+    The host mirror of the firmware's track selection (``track_select.c``),
+    used by the sparse planner (``sparse.plan_cells``); the C build is checked
+    against it in test_iwr6843_track_select. Keep it the firmware's algorithm:
+    the host pipeline's own ball search is ``find_ball``/``search_ball``.
+    """
+    loops_idx, bins = _detections(power, geo, max_range_m=max_range_m, gates_m=gates_m)
+    if loops_idx.size < 8:
+        return None
+    res = geo.range_res_m
+    n_loops = geo.n_loops
+    times = np.array([geo.loop_time(i // n_loops, i % n_loops) for i in loops_idx])
+    if time_window_s is not None:
+        keep = (times >= time_window_s[0]) & (times <= time_window_s[1])
+        if keep.sum() < 8:
+            return None
+        times, bins, loops_idx = times[keep], bins[keep], loops_idx[keep]
+    tol = 1.2 if geo.n_samples >= 128 else 0.8
+    rng = np.random.default_rng(seed)
+    best = None  # most inliers at any speed
+    best_fast = None  # most inliers among fast candidates
+    for _ in range(iterations):
+        i, j = rng.choice(times.size, 2, replace=False)
+        d_t = times[i] - times[j]
+        if abs(d_t) < 3e-3:
+            continue
+        slope = (bins[i] - bins[j]) / d_t
+        if not speed_bounds_ms[0] <= slope * res <= speed_bounds_ms[1]:
+            continue
+        icpt = bins[i] - slope * times[i]
+        inliers = np.abs(bins - (slope * times + icpt)) < tol
+        n_new = int(inliers.sum())
+        if n_new < 8:
+            continue
+        beats_best = best is None or n_new > best[0]
+        beats_fast = slope * res >= min_ball_ms and (best_fast is None or n_new > best_fast[0])
+        if not (beats_best or beats_fast):
+            continue
+        design = np.vstack([times[inliers], np.ones(n_new)]).T
+        (sl2, ic2), *_ = np.linalg.lstsq(design, bins[inliers], rcond=None)
+        if not speed_bounds_ms[0] <= sl2 * res <= speed_bounds_ms[1]:
+            continue
+        resid = bins[inliers] - (sl2 * times[inliers] + ic2)
+        rms = float(np.sqrt((resid**2).mean()))
+        cand = (n_new, sl2, ic2, rms, float(times[inliers].min()), float(times[inliers].max()))
+        if beats_best:
+            best = cand
+        if sl2 * res >= min_ball_ms and (best_fast is None or n_new > best_fast[0]):
+            best_fast = cand
+    if best is None:
+        return None
+    pick = best
+    if (
+        best_fast is not None
+        and best[1] * res < min_ball_ms
+        and best_fast[0] >= FAST_SUPPORT_FRAC * best[0]
+    ):
+        pick = best_fast
+    n_inl, slope, icpt, rms, t_first, t_last = pick
+    # quadratic refit of the picked track's inliers: local radial speed
+    inl = np.abs(bins - (slope * times + icpt)) < tol
+    quad = None
+    if inl.sum() >= 10:
+        q2, q1, q0 = np.polyfit(times[inl], bins[inl], 2)
+        if abs(2.0 * q2 * res) < MAX_RADIAL_ACCEL:
+            quad = (float(q2), float(q1), float(q0))
+    span_s = t_last - t_first
+    return BallTrack(
+        speed_ms=slope * res,
+        slope_bins=slope,
+        intercept_bins=icpt,
+        rms_bins=rms,
+        n_inliers=n_inl,
+        t_first=t_first,
+        t_last=t_last,
+        low_confidence=bool(rms >= 0.45 or span_s < 0.012),
+        quad_bins=quad,
+    )
