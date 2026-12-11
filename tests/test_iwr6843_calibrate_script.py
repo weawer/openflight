@@ -184,14 +184,20 @@ def _fake_monitors(monkeypatch, recorder: _Recorder):
         def stop(self):
             recorder.events.append("runtime stop")
 
-    class FakeOpsRadar:
+    class FakeOpsTrigger:
+        """The OPS sound trigger: its reader writes the S! the IWR asks for."""
+
+        def __init__(self, source):
+            self.source = source
+
         def request_capture(self):
             recorder.events.append("ops S!")
+            return True
 
     class FakeOpsMonitor:
         def __init__(self, **kwargs):
             recorder.ops_kwargs = kwargs
-            self.radar = FakeOpsRadar()
+            self.trigger = FakeOpsTrigger(kwargs.get("source", "sound"))
 
         def connect(self):
             recorder.events.append("ops connect")

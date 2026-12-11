@@ -402,6 +402,39 @@ class SoundTrigger(TriggerStrategy):
         self._bias_lock = threading.Lock()
         self._gate_edge_lock = threading.Lock()
         self._last_gate_edge_time: Optional[float] = None
+        # The IWR self-trigger's S! request for the wait in progress (fusion's
+        # software_trigger_event): the reader writes S! itself, so the port has
+        # one owner. None between waits.
+        self._request_lock = threading.Lock()
+        self._attempt_request: Optional[threading.Event] = None
+
+    @property
+    def awaiting_request(self) -> bool:
+        """Whether a self-trigger wait is in progress that a request would fire."""
+        with self._request_lock:
+            return self._attempt_request is not None
+
+    def request_capture(self) -> bool:
+        """Ask the OPS for its dump now (S!), from the IWR self-trigger's notice.
+
+        The reader of the wait in progress writes S!. With no wait in progress
+        the OPS is busy with the previous dump or re-arming: the request is
+        dropped, not kept, since S! later would dump a later moment. Returns
+        whether a wait took it.
+        """
+        if self.source != "iwr6843":
+            raise RuntimeError("Only the IWR6843 self-trigger requests OPS captures (S!)")
+        with self._request_lock:
+            request = self._attempt_request
+            if request is not None:
+                request.set()
+        if request is None:
+            logger.warning(
+                "[TRIGGER] IWR6843 self-trigger S! dropped: the OPS is not waiting "
+                "(busy with the previous capture)"
+            )
+            return False
+        return True
 
     def notify_gate_edge(self, timestamp: Optional[float] = None) -> None:
         """Record a BCM17 GATE edge, the same edge that drives the OPS HOST_INT.
@@ -681,12 +714,24 @@ class SoundTrigger(TriggerStrategy):
         )
 
         capture_timer = OpsCaptureTimer.start()
-        response = radar.wait_for_hardware_trigger(
-            timeout=timeout,
-            cancel_event=cancel_event,
-            on_first_byte=lambda: capture_timer.first_marker_callback(capture_started_callback),
-            gate_edge_time=self._gate_edge_time,
-        )
+        wait_kwargs = {}
+        if self.source == "iwr6843":
+            # A fresh request per wait: one left from an earlier wait never fires this one.
+            request = threading.Event()
+            with self._request_lock:
+                self._attempt_request = request
+            wait_kwargs["software_trigger_event"] = request
+        try:
+            response = radar.wait_for_hardware_trigger(
+                timeout=timeout,
+                cancel_event=cancel_event,
+                on_first_byte=lambda: capture_timer.first_marker_callback(capture_started_callback),
+                gate_edge_time=self._gate_edge_time,
+                **wait_kwargs,
+            )
+        finally:
+            with self._request_lock:
+                self._attempt_request = None
         capture_timer.response_completed()
 
         if not response:

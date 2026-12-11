@@ -2574,3 +2574,44 @@ def test_which_radars_take_the_firmware_cli_settings(tmp_path, radar, takes):
         config_path=tmp_path / "unused.cfg", output_dir=tmp_path / "dumps", radar=radar
     )
     assert monitor._radar_takes_cli_settings is takes  # pylint: disable=protected-access
+
+
+class _ObservedMonitor:
+    def __init__(self):
+        self.observers = []
+
+    def add_trigger_observer(self, observer):
+        self.observers.append(observer)
+
+
+class _OpsTrigger:
+    def __init__(self, source):
+        self.source = source
+        self.requests = 0
+
+    def request_capture(self):
+        self.requests += 1
+        return True
+
+
+def test_a_self_trigger_fire_asks_the_ops_reader_for_its_dump():
+    from openflight.iwr6843.monitor import request_ops_capture_on_self_trigger
+
+    capture_monitor = _ObservedMonitor()
+    ops_trigger = _OpsTrigger("iwr6843")
+    request_ops_capture_on_self_trigger(capture_monitor, ops_trigger)
+
+    assert ops_trigger.requests == 0
+    (observer,) = capture_monitor.observers
+    observer(123.0)
+    assert ops_trigger.requests == 1
+
+
+@pytest.mark.parametrize("ops_trigger", [_OpsTrigger("sound"), object(), None])
+def test_the_self_trigger_refuses_an_ops_trigger_that_cannot_send_s_bang(ops_trigger):
+    from openflight.iwr6843.monitor import request_ops_capture_on_self_trigger
+
+    capture_monitor = _ObservedMonitor()
+    with pytest.raises(RuntimeError, match="source iwr6843"):
+        request_ops_capture_on_self_trigger(capture_monitor, ops_trigger)
+    assert capture_monitor.observers == []

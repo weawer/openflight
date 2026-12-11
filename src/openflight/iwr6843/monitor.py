@@ -395,6 +395,23 @@ class SelfTriggerConfig:
         return f"triggerCfg {self.tee_bin} {self.snr} 1"
 
 
+def request_ops_capture_on_self_trigger(capture_monitor, ops_trigger) -> None:
+    """Make the board's Triggered notice ask the OPS for its dump (S!).
+
+    The request goes to the OPS trigger's wait in progress, whose reader writes
+    S! itself (fusion's software_trigger_event), so the OPS port keeps one owner.
+    ``ops_trigger`` is the OPS monitor's trigger, built with source "iwr6843".
+    The caller arms the capture monitor after this, once the OPS is running.
+    """
+    request = getattr(ops_trigger, "request_capture", None)
+    if not callable(request) or getattr(ops_trigger, "source", None) != "iwr6843":
+        raise RuntimeError(
+            "IWR6843 self-trigger needs the OPS sound trigger with source iwr6843, "
+            "whose reader sends S!"
+        )
+    capture_monitor.add_trigger_observer(lambda _timestamp: request())
+
+
 def self_trigger_from_flags(
     *,
     enabled: bool,

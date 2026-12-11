@@ -3716,3 +3716,69 @@ def test_ops_pre_trigger_segments_follow_the_trigger_source(explicit, self_trigg
     )
 
     assert ops_pre_trigger_segments(explicit, self_trigger=self_trigger) == expected
+
+
+class TestIwrRequestedCapture:
+    """The IWR self-trigger asks the OPS for its dump through the one OPS reader
+    (fusion's software_trigger_event): S! is written by the thread that reads the
+    port, never from the IWR worker while a dump may be arriving."""
+
+    @staticmethod
+    def _waiting_radar(seen):
+        """An OPS whose wait blocks until its request event is set, then dumps."""
+        radar = MagicMock()
+        radar.last_hardware_trigger_first_byte_timestamp = None
+
+        def wait(**kwargs):
+            event = kwargs.get("software_trigger_event")
+            seen.append(event)
+            if event is None:
+                return ""
+            return '{"I": [1]}' if event.wait(2.0) else ""
+
+        radar.wait_for_hardware_trigger.side_effect = wait
+        return radar
+
+    def test_each_self_trigger_wait_hands_the_reader_a_fresh_request(self):
+        seen = []
+        trigger = SoundTrigger(source="iwr6843")
+        radar = self._waiting_radar(seen)
+        processor = MagicMock()
+        processor.parse_capture.return_value = None
+
+        for _ in range(2):
+            worker = threading.Thread(
+                target=trigger.wait_for_trigger, args=(radar, processor), kwargs={"timeout": 2.0}
+            )
+            worker.start()
+            deadline = time.time() + 2.0
+            while not trigger.awaiting_request and time.time() < deadline:
+                time.sleep(0.005)
+            assert trigger.request_capture() is True
+            worker.join(timeout=3.0)
+            assert not worker.is_alive()
+
+        assert len(seen) == 2 and seen[0] is not seen[1]
+        assert all(event.is_set() for event in seen)
+        assert not trigger.awaiting_request
+
+    def test_a_request_while_the_ops_is_not_waiting_is_dropped_not_kept(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING)
+        trigger = SoundTrigger(source="iwr6843")
+
+        assert trigger.request_capture() is False
+        assert any("S!" in r.getMessage() for r in caplog.records)
+        # A dropped request never reaches the next wait: that would dump a later moment.
+        seen = []
+        trigger.wait_for_trigger(self._waiting_radar(seen), MagicMock(), timeout=0.05)
+        assert seen and not seen[0].is_set()
+
+    def test_the_sound_gate_passes_no_request_and_refuses_one(self):
+        seen = []
+        trigger = SoundTrigger(source="sound")
+        trigger.wait_for_trigger(self._waiting_radar(seen), MagicMock(), timeout=0.05)
+        assert seen == [None]
+        with pytest.raises(RuntimeError, match="self-trigger"):
+            trigger.request_capture()

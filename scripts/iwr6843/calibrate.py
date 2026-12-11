@@ -40,11 +40,13 @@ from openflight.iwr6843.monitor import (
     SELF_TRIGGER_OPS_PRE_TRIGGER_SEGMENTS,
     IWR6843CaptureMonitor,
     SelfTriggerConfig,
+    request_ops_capture_on_self_trigger,
     self_trigger_from_flags,
     tx_order_from_config,
 )
 from openflight.iwr6843.runtime import IWR6843Runtime
 from openflight.iwr6843.shot import process_dump
+from openflight.rig_geometry import rig_radar_height_m
 from openflight.rolling_buffer.monitor import (
     SOUND_PRE_TRIGGER_SEGMENTS,
     RollingBufferMonitor,
@@ -272,6 +274,13 @@ def _print_record(summary: CalibrationSummary) -> None:
     )
 
 
+def _with_rig_height(calibration: Calibration) -> Calibration:
+    """``calibration`` with the enclosure rig file's mount height, as the kiosk
+    sets it; ``--radar-height-m`` still overrides it through the clone."""
+    calibration.meta["radar_height_m"] = rig_radar_height_m()
+    return calibration
+
+
 def main() -> int:
     args = _build_parser().parse_args()
     logging.basicConfig(
@@ -297,7 +306,7 @@ def main() -> int:
     tee_range_m, net_range_m = _ranges_from_tape(args, array_depth_m)
 
     calibration = clone_calibration(
-        Calibration.load(str(resolve_calibration_path(args.cal))),
+        _with_rig_height(Calibration.load(str(resolve_calibration_path(args.cal)))),
         tee_range_m=tee_range_m,
         tilt_deg=args.tilt_deg,
         radar_height_m=args.radar_height_m,
@@ -447,10 +456,8 @@ def main() -> int:
         ops_monitor.set_club(club)
         ops_monitor.start(shot_callback=on_shot)
         if self_trigger is not None:
-            ops_radar = ops_monitor.radar
-            iwr_monitor.add_trigger_observer(
-                lambda _timestamp, radar=ops_radar: radar.request_capture()
-            )
+            # S! goes through the OPS reader, the only thread on its link.
+            request_ops_capture_on_self_trigger(iwr_monitor, ops_monitor.trigger)
             iwr_monitor.arm()
         done.wait()
     finally:
