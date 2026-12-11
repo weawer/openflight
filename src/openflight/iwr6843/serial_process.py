@@ -143,11 +143,17 @@ def _stats(radar, _request: dict) -> tuple[dict, bytes]:
     return {"ok": True, "reply": radar.stats()}, b""
 
 
+def _release_sparse_freeze(radar, request: dict) -> tuple[dict, bytes]:
+    radar.release_sparse_freeze(float(request["timeout_s"]))
+    return {"ok": True}, b""
+
+
 _OPERATIONS: dict[str, Callable[[Any, dict], tuple[dict, bytes]]] = {
     "send_config": _send_config,
     "read_dump_timed": _read_dump,
     "stop_sensor": _stop_sensor,
     "stats": _stats,
+    "release_sparse_freeze": _release_sparse_freeze,
 }
 
 
@@ -407,6 +413,17 @@ class IWR6843SerialProcess:
         """Firmware health line, from the serial process."""
         reply, _payload = self._call({"op": "stats"}, STATS_TIMEOUT_S + self._reply_margin_s)
         return str(reply["reply"])
+
+    def release_sparse_freeze(self, timeout_s: float = 8.0) -> None:
+        """``IWR6843Radar.release_sparse_freeze`` (l3release) in the serial process.
+
+        The monitor rearms with it after a capture; without it a board left
+        stopped would be restarted instead.
+        """
+        self._call(
+            {"op": "release_sparse_freeze", "timeout_s": float(timeout_s)},
+            float(timeout_s) + self._reply_margin_s,
+        )
 
     def stop_sensor(self) -> None:
         """``IWR6843Radar.stop_sensor`` in the serial process."""

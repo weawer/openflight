@@ -958,8 +958,12 @@ class IWR6843CaptureMonitor:
         """A capture running and, with the self-trigger, not latched.
 
         Unreadable stats count as not armed. Firmware whose stats carry no
-        ``active=`` field cannot say, and is left alone.
+        ``active=`` field cannot say, and is left alone; so is a radar with no
+        ``stats`` at all, which would otherwise be restarted until the monitor
+        stops.
         """
+        if not callable(getattr(self.radar, "stats", None)):
+            return True
         try:
             text = self.radar.stats()
         except Exception as exc:  # pylint: disable=broad-exception-caught

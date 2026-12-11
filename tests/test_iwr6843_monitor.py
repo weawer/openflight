@@ -2485,3 +2485,64 @@ def test_the_monitor_reads_dumps_through_its_own_serial_process(tmp_path, monkey
     assert timing is not None
     assert edge_mono_ns <= timing.request_written_ns <= timing.cli_ready_ns <= returned_mono_ns
     assert not monitor.ready_snapshot()["serial_open"]
+
+
+def test_a_radar_that_cannot_report_its_state_is_left_alone_after_a_capture(tmp_path):
+    """Merge regression: the rearm check retried forever on a radar without stats().
+
+    The self-trigger line rearms the board after every capture until its stats
+    say it runs. A radar with no ``stats`` cannot say, like firmware whose stats
+    carry no ``active=``, so it is left alone instead of restarted in a loop.
+    """
+    import queue
+    import threading
+
+    from openflight.clock_mapping import EdgeObservation
+    from openflight.gate_timing import GateEvent
+    from openflight.iwr6843.dump import pack_dump
+
+    raw = pack_dump(np.ones((2, 6, 4, 7), dtype=complex), n_tx=3, version=3)
+
+    class StatelessRadar:
+        port = "/dev/fake-iwr6843"
+        configured = 0
+
+        def read_dump(self):
+            return raw
+
+        def send_config(self, *_args, **_kwargs):
+            self.configured += 1
+            raise RuntimeError("no board to restart")
+
+    radar = StatelessRadar()
+    monitor = IWR6843CaptureMonitor(
+        config_path=tmp_path / "unused.cfg", output_dir=tmp_path / "dumps", radar=radar
+    )
+    event = GateEvent(
+        event_id="gate-1",
+        observation=EdgeObservation(
+            edge_seq=None,
+            mono_before_ns=1_000,
+            mono_after_ns=2_000,
+            edge_age_ns=0,
+            wall_minus_mono_low_ns=0,
+            wall_minus_mono_high_ns=10,
+            backend="LGPIOFactory",
+            observer_wall_s=1_700_000_000.0,
+        ),
+    )
+    monitor._events = queue.Queue()  # pylint: disable=protected-access
+    monitor._events.put(event)  # pylint: disable=protected-access
+    monitor._events.put(None)  # pylint: disable=protected-access
+    monitor._running = True  # pylint: disable=protected-access
+    worker = threading.Thread(target=monitor._capture_loop, daemon=True)  # pylint: disable=protected-access
+    worker.start()
+    worker.join(timeout=5.0)
+    stuck = worker.is_alive()
+    monitor._running = False  # pylint: disable=protected-access
+    worker.join(timeout=5.0)
+
+    assert not stuck, "the capture loop never returned"
+    assert radar.configured == 0
+    capture = monitor.capture_for_shot(None, timeout_s=0.0)
+    assert capture is not None and capture.valid
