@@ -7465,7 +7465,7 @@ class TestSelfTriggerBoardSettings:
 
     def test_a_full_capture_plans_no_cells(self, monkeypatch, tmp_path):
         monkeypatch.setattr(server_module, "inclinometer_service", None)
-        _ok, captured = self._init(monkeypatch, tmp_path, full_capture=True)
+        _ok, captured = self._init(monkeypatch, tmp_path, full_capture=True, save_dumps=True)
 
         assert captured["full_capture"] is True
         assert server_module.iwr6843_runtime.capture_monitor.slice_planner is None
@@ -7657,6 +7657,10 @@ class TestSelfTriggerBoardCli:
                 "--iwr6843-ball-snr must be 1..",
             ),
             (["--iwr6843-setup-poll-s", "0"], "--iwr6843-setup-poll-s must be positive"),
+            (
+                ["--iwr6843-self-trigger", "--iwr6843-tee-m", "1.6", "--iwr6843-full-capture"],
+                "--iwr6843-full-capture requires --iwr6843-save-dumps",
+            ),
         ],
     )
     def test_cli_refuses_board_settings_that_cannot_work(
@@ -7681,6 +7685,7 @@ class TestSelfTriggerBoardCli:
             "--iwr6843-setup-poll-s",
             "2",
             "--iwr6843-full-capture",
+            "--iwr6843-save-dumps",
             "--no-iwr6843-onboard-track",
             "--iwr6843-tee-band-bins",
             "4",
@@ -7709,3 +7714,697 @@ class TestSelfTriggerBoardCli:
         assert received["ball_snr"] is None
         assert received["veto_no_ball"] is False
         assert received["flight"] == "net"
+
+
+class TestSelfTriggerOnboardResult:
+    """Under the self-trigger the board's own result is the shot's IWR data."""
+
+    @staticmethod
+    def _onboard_packet(
+        verdict="valid",
+        vertical=14.5,
+        horizontal=-1.2,
+        path=2.5,
+        attack=-3.0,
+        confidence=0.8,
+        flags=None,
+    ):
+        """``flags`` maps a metric name to Measurement overrides (implausible, fallback)."""
+        from openflight.iwr6843 import firmware_host as fw
+        from openflight.iwr6843.shot_result import Measurement, ShotResultPacket
+
+        values = {
+            "ball_speed": 60.0,
+            "vertical_launch": vertical,
+            "horizontal_launch": horizontal,
+            "club_speed": 40.0,
+            "club_path": path,
+            "angle_of_attack": attack,
+            "spin_rate": None,
+            "spin_axis": None,
+            "impact_range": 1.6,
+        }
+        flags = flags or {}
+        metrics = {
+            name: Measurement(
+                name=name,
+                value=values[name],
+                confidence=confidence if values[name] is not None else 0.0,
+                measured=values[name] is not None and name != "impact_range",
+                radial_only=False,
+                implausible=flags.get(name, {}).get("implausible", False),
+                fallback=flags.get(name, {}).get("fallback", False),
+            )
+            for name in fw.RESULT_METRIC_NAMES
+        }
+        return ShotResultPacket(
+            version=1,
+            shot_id=4,
+            metrics=metrics,
+            quality=frozenset({"ball_locked", "impact_geometric"}),
+            impact_timestamp_us=23000,
+            verdict=verdict,
+            impact_source="geometry",
+            club_points=7,
+            ball_points=9,
+            smash=1.5,
+        )
+
+    @staticmethod
+    def _onboard_only_capture(onboard):
+        return SimpleNamespace(
+            trigger_timestamp=100.01,
+            path=None,
+            raw=None,
+            dump_duration_s=0.05,
+            error=None,
+            valid=False,
+            onboard_only=True,
+            sequence=1,
+            onboard_result=onboard,
+        )
+
+    @staticmethod
+    def _read_back_capture(**overrides):
+        values = {
+            "trigger_timestamp": 100.01,
+            "path": Path("/tmp/test.l3dump"),
+            "raw": b"raw",
+            "dump_duration_s": 4.5,
+            "error": None,
+            "valid": True,
+            "onboard_only": False,
+            "sequence": 1,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    @staticmethod
+    def _host_measurement():
+        return SimpleNamespace(
+            accepted=True,
+            status="accepted",
+            angle_deg=17.42,
+            horizontal_deg=2.25,
+            horizontal_confidence=0.63,
+            horizontal_status="hlcmf_v0_accepted",
+            n_snapshots=20,
+            n_frames=6,
+            component_std_deg=1.1,
+            range_evidence=None,
+            to_dict=lambda: {"estimator": "lcmf_v1", "launch_angle_deg": 17.42},
+        )
+
+    @staticmethod
+    def _host_club_path():
+        return SimpleNamespace(
+            accepted=True,
+            status="accepted",
+            path_deg=0.0,
+            confidence=0.82,
+            n_frames=5,
+            candidate_path_deg=0.0,
+            candidate_path_status="candidate_available",
+            candidate_attack_angle_deg=-4.1,
+            attack_angle_status="candidate_available",
+            range_evidence=None,
+            to_dict=lambda: {"status": "accepted", "path_deg": 0.0},
+        )
+
+    def _onboard_shot(  # pylint: disable=too-many-arguments
+        self,
+        monkeypatch,
+        onboard,
+        *,
+        measurement=None,
+        club_path=None,
+        capture=None,
+        horizontal_offset_deg=None,
+        inclinometer=None,
+        emitted=None,
+        club_speed_mph=80.0,
+        session_log=None,
+        self_trigger=True,
+    ):
+        """Run one shot through _process_iwr6843_angle with the board's ``onboard``
+        result. By default the capture is onboard-only (no readback, no host
+        measurement); pass ``measurement``/``club_path`` and a read-back ``capture``
+        for a session that keeps its dumps."""
+        from iwr6843_fakes import FakeIWRRuntime
+
+        if capture is None:
+            capture = self._onboard_only_capture(onboard)
+        runtime = FakeIWRRuntime(
+            process_shot=lambda **kwargs: SimpleNamespace(
+                capture=capture,
+                measurement=measurement,
+                club_path=club_path,
+                onboard=onboard,
+            )
+        )
+        runtime.self_trigger_enabled = self_trigger
+        runtime.horizontal_phase_reference_rad = 0.0
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "horizontal_offset_deg", horizontal_offset_deg)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: session_log)
+        monkeypatch.setattr(server_module, "monitor", None)
+        monkeypatch.setattr(
+            server_module, "iwr6843_runtime_config", {"enabled": True, "capture_format": "iq16"}
+        )
+        if emitted is not None:
+            monkeypatch.setattr(
+                server_module.socketio,
+                "emit",
+                lambda event, payload: emitted.append((event, payload)),
+            )
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=club_speed_mph,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+            inclinometer=inclinometer,
+        )
+        server_module._process_iwr6843_angle(shot)
+        return shot
+
+    def test_onboard_launch_angles_and_club_delivery_go_on_the_shot(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
+
+        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert shot.launch_angle_vertical_source == "radar"
+        assert shot.launch_angle_vertical_confidence == pytest.approx(0.8)
+        assert shot.launch_angle_confidence == pytest.approx(0.8)
+        assert shot.angle_source == "radar"
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+        assert shot.launch_angle_horizontal_source == "radar"
+        assert shot.launch_angle_horizontal_confidence == pytest.approx(0.8)
+        assert shot.launch_angle_horizontal_frame == "unit_boresight"
+        assert shot.iwr6843_horizontal_deg == pytest.approx(-1.2)
+        assert shot.experimental_club_path_deg == pytest.approx(2.5)
+        assert shot.experimental_club_path_status == "onboard"
+        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
+        assert shot.experimental_attack_angle_status == "onboard"
+        assert shot.club_path_deg is None, "club delivery stays experimental"
+        assert shot.ball_speed_mph == 100.0, "OPS ball speed is never overridden"
+        assert shot.iwr6843_onboard["verdict"] == "valid"
+        assert shot.to_dict()["iwr6843_onboard"]["shot_id"] == 4
+        producers = shot.input_sources["launch_producers"]
+        assert producers == {"vertical": "iwr6843_onboard", "horizontal": "iwr6843_onboard"}
+
+    def test_onboard_only_capture_reports_the_board_angle_not_a_capture_error(self, monkeypatch):
+        emitted = []
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), emitted=emitted)
+
+        assert emitted[-1] == (
+            "trigger_diagnostic_update",
+            {
+                "timestamp": shot.timestamp.isoformat(),
+                "iwr6843": {"state": "accepted", "reason": "accepted", "angle_deg": 14.5},
+            },
+        )
+
+    def test_the_sound_gate_still_publishes_the_host_pipeline(self, monkeypatch):
+        shot = self._onboard_shot(
+            monkeypatch,
+            self._onboard_packet(),
+            measurement=self._host_measurement(),
+            capture=self._read_back_capture(),
+            self_trigger=False,
+        )
+
+        assert shot.launch_angle_vertical == pytest.approx(17.42)
+        assert shot.iwr6843_onboard is None
+        assert shot.input_sources["launch_producers"]["vertical"] == "iwr6843"
+
+    def test_the_host_pipeline_never_reaches_a_self_triggered_shot(self, monkeypatch):
+        """A kept readback runs the host pipeline, but the shot is the board's."""
+        shot = self._onboard_shot(
+            monkeypatch,
+            self._onboard_packet(),
+            measurement=self._host_measurement(),
+            club_path=self._host_club_path(),
+            capture=self._read_back_capture(),
+        )
+
+        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+        assert shot.experimental_club_path_deg == pytest.approx(2.5)
+        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
+
+    def test_the_host_pipeline_is_not_a_fallback_for_an_empty_board(self, monkeypatch):
+        shot = self._onboard_shot(
+            monkeypatch,
+            self._onboard_packet(vertical=None, horizontal=None, path=None, attack=None),
+            measurement=self._host_measurement(),
+            club_path=self._host_club_path(),
+            capture=self._read_back_capture(),
+        )
+
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_horizontal is None
+        assert shot.iwr6843_horizontal_deg is None
+        assert shot.experimental_club_path_deg is None
+        assert shot.experimental_attack_angle_deg is None
+
+    def test_a_failed_readback_still_publishes_the_board_angles(self, monkeypatch):
+        shot = self._onboard_shot(
+            monkeypatch,
+            self._onboard_packet(),
+            capture=self._read_back_capture(raw=None, valid=False, error="short IWR6843 dump"),
+        )
+
+        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+
+    @pytest.mark.parametrize(
+        "packet_kwargs",
+        [
+            {"horizontal": None},
+            {"flags": {"horizontal_launch": {"implausible": True}}},
+            {"flags": {"horizontal_launch": {"fallback": True}}},
+        ],
+        ids=["missing", "implausible", "fallback"],
+    )
+    def test_unusable_onboard_horizontal_leaves_it_empty(self, monkeypatch, packet_kwargs):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(**packet_kwargs))
+
+        assert shot.launch_angle_horizontal is None
+        assert shot.launch_angle_horizontal_source is None
+        assert shot.iwr6843_horizontal_deg is None
+        assert shot.launch_angle_vertical == pytest.approx(14.5), "vertical is judged on its own"
+
+    def test_an_onboard_horizontal_no_ball_leaves_at_is_withheld(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(horizontal=60.0))
+
+        assert shot.launch_angle_horizontal is None
+        assert shot.launch_angle_horizontal_reason.startswith("radar")
+
+    @pytest.mark.parametrize(
+        ("packet_kwargs", "reason"),
+        [
+            ({"vertical": None}, "vertical_launch missing"),
+            ({"flags": {"vertical_launch": {"implausible": True}}}, "vertical_launch implausible"),
+            ({"flags": {"vertical_launch": {"fallback": True}}}, "vertical_launch fallback"),
+            ({"vertical": 89.0}, "vertical_launch implausible"),
+        ],
+        ids=["missing", "flagged", "fallback", "beyond-plausible"],
+    )
+    def test_unusable_onboard_vertical_is_withheld_and_reported(
+        self, monkeypatch, packet_kwargs, reason
+    ):
+        emitted = []
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(**packet_kwargs), emitted=emitted
+        )
+
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_vertical_source is None
+        assert shot.angle_source is None
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+        assert emitted[-1][1]["iwr6843"] == {"state": "rejected", "reason": reason}
+
+    def test_invalid_onboard_verdict_applies_nothing(self, monkeypatch):
+        emitted = []
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(verdict="invalid"), emitted=emitted
+        )
+
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_horizontal is None
+        assert shot.experimental_club_path_deg is None
+        assert shot.experimental_attack_angle_deg is None
+        assert shot.iwr6843_onboard["verdict"] == "invalid"
+        assert emitted[-1][1]["iwr6843"] == {
+            "state": "rejected",
+            "reason": "onboard verdict invalid",
+        }
+
+    def test_partial_verdict_applies_only_its_usable_metrics(self, monkeypatch):
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(verdict="partial", vertical=None, path=None)
+        )
+
+        assert shot.launch_angle_vertical is None
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+        assert shot.experimental_club_path_deg is None
+        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
+
+    def test_club_metrics_ride_through_a_ball_fallback(self, monkeypatch):
+        """fallback is about the ball's lock, so it withholds launch angles only."""
+        flags = {name: {"fallback": True} for name in ("club_path", "angle_of_attack")}
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(flags=flags))
+
+        assert shot.experimental_club_path_deg == pytest.approx(2.5)
+        assert shot.experimental_attack_angle_deg == pytest.approx(-3.0)
+
+    def test_missing_onboard_result_reports_an_error_and_keeps_the_ops_shot(self, monkeypatch):
+        emitted = []
+        shot = self._onboard_shot(monkeypatch, None, emitted=emitted)
+
+        assert shot.iwr6843_onboard is None
+        assert shot.launch_angle_vertical is None
+        assert shot.ball_speed_mph == 100.0
+        assert emitted[-1][1]["iwr6843"] == {"state": "error", "reason": "no onboard result"}
+
+    def test_missing_onboard_result_with_a_saved_readback_is_not_an_error(self, monkeypatch):
+        emitted = []
+        capture = self._read_back_capture(sequence=7, onboard_result=None)
+        shot = self._onboard_shot(monkeypatch, None, emitted=emitted, capture=capture)
+
+        assert shot.iwr6843_onboard is None
+        assert emitted[-1][1]["iwr6843"] == {
+            "state": "no_onboard",
+            "reason": "no onboard result; readback #7 saved",
+        }
+
+    def test_no_capture_at_all_is_an_error_and_keeps_the_ops_shot(self, monkeypatch):
+        from iwr6843_fakes import FakeIWRRuntime
+
+        emitted = []
+        runtime = FakeIWRRuntime()
+        runtime.self_trigger_enabled = True
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(server_module, "get_session_logger", lambda: None)
+        monkeypatch.setattr(
+            server_module.socketio, "emit", lambda event, payload: emitted.append((event, payload))
+        )
+        shot = Shot(
+            ball_speed_mph=100.0,
+            club_speed_mph=80.0,
+            timestamp=datetime.now(),
+            impact_timestamp=100.0,
+            club=ClubType.IRON_9,
+        )
+        server_module._process_iwr6843_angle(shot)
+
+        assert shot.ball_speed_mph == 100.0
+        assert emitted[-1][1]["iwr6843"] == {
+            "state": "error",
+            "reason": "no capture matched the OPS impact timestamp",
+        }
+
+    def test_vetoed_capture_reports_its_veto(self, monkeypatch):
+        emitted = []
+        self._onboard_shot(
+            monkeypatch,
+            None,
+            capture=self._read_back_capture(
+                raw=None, valid=False, error="vetoed: no ball flight", path=None
+            ),
+            emitted=emitted,
+        )
+
+        assert emitted[-1][1]["iwr6843"] == {"state": "error", "reason": "vetoed: no ball flight"}
+
+    def test_the_target_line_turns_onboard_horizontal_and_path(self, monkeypatch):
+        """The board measures from its boresight; the kiosk reports every horizontal
+        with the one horizontal offset (the target line once set)."""
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(), horizontal_offset_deg=1.5
+        )
+
+        assert shot.launch_angle_horizontal == pytest.approx(0.3)
+        assert shot.iwr6843_horizontal_deg == pytest.approx(0.3)
+        assert shot.launch_angle_horizontal_frame == "target_line"
+        assert shot.experimental_club_path_deg == pytest.approx(4.0)
+        assert shot.experimental_club_path_frame == "target_line"
+        assert shot.launch_angle_vertical == pytest.approx(14.5)
+        assert shot.iwr6843_onboard["metrics"]["horizontal_launch"]["value"] == pytest.approx(-1.2)
+
+    @pytest.mark.parametrize(
+        ("inclinometer", "vertical", "attack"),
+        [
+            # the board measured at the configured tilt; the shot's effective tilt adds on
+            (
+                {
+                    "applied_to": ["iwr6843"],
+                    "configured_iwr_tilt_deg": 11.5,
+                    "effective_iwr_tilt_deg": 16.0,
+                },
+                19.0,
+                1.5,
+            ),
+            # a board started at the effective tilt already includes it
+            (
+                {
+                    "applied_to": ["iwr6843"],
+                    "configured_iwr_tilt_deg": 11.5,
+                    "effective_iwr_tilt_deg": 16.0,
+                    "board_iwr_tilt_deg": 16.0,
+                },
+                14.5,
+                -3.0,
+            ),
+            # what the enclosure moved since startup
+            (
+                {
+                    "applied_to": ["iwr6843"],
+                    "configured_iwr_tilt_deg": 11.5,
+                    "effective_iwr_tilt_deg": 16.0,
+                    "board_iwr_tilt_deg": 14.0,
+                },
+                16.5,
+                -1.0,
+            ),
+            # a reading not applied to the IWR leaves the board's angles alone
+            (
+                {
+                    "applied_to": ["camera"],
+                    "configured_iwr_tilt_deg": 11.5,
+                    "effective_iwr_tilt_deg": 16.0,
+                },
+                14.5,
+                -3.0,
+            ),
+        ],
+        ids=["configured", "board-at-effective", "moved-since-startup", "not-applied"],
+    )
+    def test_the_inclinometer_corrects_onboard_vertical_and_attack(
+        self, monkeypatch, inclinometer, vertical, attack
+    ):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), inclinometer=inclinometer)
+
+        assert shot.launch_angle_vertical == pytest.approx(vertical)
+        assert shot.experimental_attack_angle_deg == pytest.approx(attack)
+        assert shot.launch_angle_horizontal == pytest.approx(-1.2)
+        assert shot.experimental_club_path_deg == pytest.approx(2.5)
+
+    def test_onboard_confidence_is_capped_like_every_radar_angle(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(confidence=1.0))
+
+        assert shot.launch_angle_vertical_confidence == pytest.approx(
+            server_module.ANGLE_CONFIDENCE_CEILING
+        )
+        assert shot.launch_angle_horizontal_confidence == pytest.approx(
+            server_module.ANGLE_CONFIDENCE_CEILING
+        )
+
+    @staticmethod
+    def _session():
+        captures, checks = [], []
+        session = SimpleNamespace(
+            stats={"shots_detected": 1},
+            log_iwr6843_capture=lambda **kwargs: captures.append(kwargs),
+            log_iwr_ops_comparison=checks.append,
+        )
+        return session, captures, checks
+
+    def test_ops_check_is_saved_on_the_shot_exactly_as_logged(self, monkeypatch):
+        session, _captures, checks = self._session()
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet(), session_log=session)
+
+        assert shot.iwr6843_ops_check == checks[0]
+        assert shot.to_dict()["iwr6843_ops_check"] == checks[0]
+        check = shot.iwr6843_ops_check
+        assert check["ops_ball_speed_mph"] == 100.0 and check["capture_format"] == "iq16"
+        assert check["iwr_ball_speed_mph"] == pytest.approx(60.0 * 2.23694)
+        # 134.2 vs 100 mph at confidence 0.8: far outside 3.75%.
+        assert check["ball_agreement"] == "disagree"
+        assert shot.ball_speed_mph == 100.0, "a disagreement never replaces the OPS"
+
+    def test_ops_check_is_saved_without_a_session_logger(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
+
+        assert shot.iwr6843_ops_check is not None
+
+    def test_no_onboard_result_saves_no_ops_check(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, None)
+
+        assert shot.iwr6843_ops_check is None
+
+    @pytest.mark.parametrize("record", [{"valid": True, "cause": "crossing"}, None])
+    def test_the_dumps_fire_record_goes_to_the_session_log(self, monkeypatch, record):
+        session, captures, _checks = self._session()
+        capture = self._read_back_capture(fire_record=record)
+        self._onboard_shot(
+            monkeypatch, self._onboard_packet(), capture=capture, session_log=session
+        )
+
+        assert captures[0]["fire_record"] == record
+
+    def test_an_onboard_only_capture_is_still_logged_to_the_session(self, monkeypatch):
+        session, captures, _checks = self._session()
+        self._onboard_shot(monkeypatch, self._onboard_packet(), session_log=session)
+
+        assert captures[0]["capture_bytes"] == 0
+        assert captures[0]["capture_path"] is None
+        assert captures[0]["capture_error"] is None
+        assert captures[0]["measurement"] is None
+
+    def test_missing_ops_club_speed_is_filled_from_the_board(self, monkeypatch):
+        session, _captures, checks = self._session()
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(), club_speed_mph=None, session_log=session
+        )
+
+        assert shot.club_speed_mph == pytest.approx(40.0 * 2.23694)
+        assert shot.club_speed_source == "iwr6843"
+        # Built before the fill: the board's club speed is not checked against itself.
+        assert checks[0]["ops_club_speed_mph"] is None
+        assert checks[0]["club_agreement"] == "unchecked"
+
+    def test_ops_club_speed_is_never_overwritten(self, monkeypatch):
+        shot = self._onboard_shot(monkeypatch, self._onboard_packet())
+
+        assert shot.club_speed_mph == 80.0
+
+    @pytest.mark.parametrize(
+        "packet_kwargs",
+        [{"verdict": "invalid"}, {"flags": {"club_speed": {"implausible": True}}}],
+        ids=["invalid", "implausible"],
+    )
+    def test_unusable_board_club_speed_fills_nothing(self, monkeypatch, packet_kwargs):
+        shot = self._onboard_shot(
+            monkeypatch, self._onboard_packet(**packet_kwargs), club_speed_mph=None
+        )
+
+        assert shot.club_speed_mph is None
+        assert shot.club_speed_source is None
+
+    @staticmethod
+    def _comparison_rows(text):
+        """Comparison block rows keyed by their label column."""
+        lines = text.splitlines()
+        return lines[0], {line[2:15].strip(): line for line in lines[1:]}
+
+    @staticmethod
+    def _comparison_shot(**overrides):
+        values = {
+            "ball_speed_mph": 100.0,
+            "club_speed_mph": 80.0,
+            "timestamp": datetime.now(),
+            "club": ClubType.IRON_9,
+            "spin_rpm": 6500.0,
+        }
+        values.update(overrides)
+        return Shot(**values)
+
+    def test_onboard_comparison_prints_every_metric_beside_its_comparator(self):
+        onboard = self._onboard_packet()
+        measurement = SimpleNamespace(angle_deg=13.0, horizontal_deg=-0.5)
+        club_path = SimpleNamespace(path_deg=2.0, candidate_attack_angle_deg=-4.0)
+
+        text = server_module.format_onboard_comparison(
+            self._comparison_shot(), onboard, measurement, club_path
+        )
+        header, rows = self._comparison_rows(text)
+
+        assert "shot 4 v1: valid" in header
+        assert "club 7 pts / ball 9 pts" in header
+        assert "| OPS 100.0 mph  Δ +34.2" in rows["ball speed"]
+        assert "| OPS 80.0 mph  Δ +9.5" in rows["club speed"]
+        assert "| host 13.0°  Δ +1.5" in rows["launch V"]
+        assert "| host -0.5°  Δ -0.7" in rows["launch H"]
+        assert "| host 2.0°  Δ +0.5" in rows["club path"]
+        assert "| host cand -4.0°  Δ +1.0" in rows["attack"]
+        assert "|" not in rows["impact range"], "the OPS and host have no impact range"
+        assert "| OPS 1.25  Δ +0.25" in rows["smash"]
+
+    def test_onboard_comparison_flags_implausible_values_and_withholds_their_delta(self):
+        from dataclasses import replace
+
+        onboard = self._onboard_packet()
+        metrics = dict(onboard.metrics)
+        metrics["ball_speed"] = replace(metrics["ball_speed"], implausible=True, fallback=True)
+        metrics["club_speed"] = replace(metrics["club_speed"], radial_only=True)
+        onboard = replace(onboard, metrics=metrics)
+
+        text = server_module.format_onboard_comparison(self._comparison_shot(), onboard, None, None)
+        _, rows = self._comparison_rows(text)
+
+        assert "[IMPLAUSIBLE,fallback]" in rows["ball speed"]
+        assert "Δ" not in rows["ball speed"], "an implausible value is never read as agreement"
+        assert "Δ +9.5" in rows["club speed"], "radial-only speeds are still usable"
+
+    def test_onboard_comparison_shows_missing_values_without_deltas(self):
+        onboard = self._onboard_packet(verdict="partial", vertical=None, path=None)
+
+        text = server_module.format_onboard_comparison(
+            self._comparison_shot(club_speed_mph=None, spin_rpm=None), onboard, None, None
+        )
+        _, rows = self._comparison_rows(text)
+
+        assert rows["launch V"].rstrip().endswith("| host -")
+        for label in ("launch V", "club path", "club speed", "spin rate", "smash"):
+            assert "Δ" not in rows[label]
+
+
+class TestSelfTriggerLatencyLog:
+    """S! -> OPS freeze is logged, and warned past the OPS pre-trigger."""
+
+    @staticmethod
+    def _run(monkeypatch, caplog, freeze_s, *, segments=16):
+        runtime = SimpleNamespace(self_trigger_enabled=True)
+        monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
+        monkeypatch.setattr(
+            server_module,
+            "monitor",
+            SimpleNamespace(
+                trigger=SimpleNamespace(pre_trigger_segments=segments), sample_rate_ksps=30
+            ),
+        )
+        shot = SimpleNamespace(impact_timestamp=100.0 + freeze_s)
+        capture = SimpleNamespace(trigger_timestamp=100.0)
+        with caplog.at_level("INFO", logger="openflight.server"):
+            server_module._check_self_trigger_latency(shot, capture)
+        return [r for r in caplog.records if "S! -> OPS freeze" in r.getMessage()]
+
+    def test_logs_the_ops_freeze_after_s_bang(self, monkeypatch, caplog):
+        (record,) = self._run(monkeypatch, caplog, 0.002)
+        assert record.levelname == "INFO"
+        assert "2.0 ms" in record.getMessage()
+
+    def test_warns_when_the_ops_froze_past_the_pre_trigger_window(self, monkeypatch, caplog):
+        # 16 of 32 segments of a 4096-sample, 30 ksps buffer: 68.3 ms
+        (record,) = self._run(monkeypatch, caplog, 0.080)
+        assert record.levelname == "WARNING"
+        assert "68.3 ms" in record.getMessage()
+
+
+def test_a_full_capture_without_saved_dumps_is_refused(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="full_capture needs save_dumps"):
+        TestSelfTriggerBoardSettings._init(  # pylint: disable=protected-access
+            monkeypatch, tmp_path, full_capture=True, save_dumps=False
+        )
+
+
+def test_the_self_triggers_readback_follows_save_dumps(monkeypatch, tmp_path):
+    """3A: the board's result is the shot; the ring is read back only for kept dumps."""
+    monkeypatch.setattr(server_module, "inclinometer_service", None)
+    for save_dumps in (False, True):
+        _ok, captured = TestSelfTriggerBoardSettings._init(  # pylint: disable=protected-access
+            monkeypatch, tmp_path, save_dumps=save_dumps
+        )
+        assert captured["readback"] is save_dumps
+        assert captured["save_dumps"] is save_dumps
+        assert server_module.iwr6843_runtime_config["readback"] is save_dumps
+
+
+def test_a_cfg_whose_format_cannot_be_read_does_not_fail_init(monkeypatch, tmp_path):
+    monkeypatch.setattr(server_module, "inclinometer_service", None)
+    ok, _captured = TestSelfTriggerBoardSettings._init(  # pylint: disable=protected-access
+        monkeypatch, tmp_path
+    )
+    assert ok
+    assert server_module.iwr6843_runtime_config["capture_format"] is None

@@ -3682,6 +3682,11 @@ def _check_iwr6843_board_settings(parser, args) -> None:
             check_ball_snr(args.iwr6843_ball_snr)
         except ValueError as error:
             parser.error(f"--iwr6843-ball-snr must be {str(error).split('must be ', 1)[1]}")
+    if args.iwr6843_full_capture and not _iwr6843_save_dumps(args):
+        parser.error(
+            "--iwr6843-full-capture requires --iwr6843-save-dumps (or --debug): without "
+            "them the self-trigger's ring is not read back"
+        )
     if not args.iwr6843_setup_poll_s > 0.0:
         parser.error(f"--iwr6843-setup-poll-s must be positive, got {args.iwr6843_setup_poll_s}")
 
@@ -3705,6 +3710,18 @@ def _resolve_iwr_mount_tilt(
     if saved is not None:
         return float(saved["configured_iwr_tilt_deg"]), "ios_companion", saved
     return float(calibration_tilt_deg), "calibration_file", None
+
+
+def _capture_format(config_path: str) -> str | None:
+    """The cfg's sample format (iq16 unless it says otherwise), for the OPS check's
+    record only: None when the cfg cannot be read or parsed, never an init failure."""
+    from .iwr6843.monitor import read_capture_config  # pylint: disable=import-outside-toplevel
+
+    try:
+        return read_capture_config(config_path).capture_format or "iq16"
+    except (OSError, ValueError, IndexError) as error:
+        logger.info("[IWR6843] Capture format not read from %s: %s", config_path, error)
+        return None
 
 
 def _self_trigger_board_calibration(board_calibration):
@@ -3816,6 +3833,8 @@ def init_iwr6843(
     if self_trigger is None and any(board_only.values()):
         given = ", ".join(name for name, set_ in board_only.items() if set_)
         raise ValueError(f"{given} needs the IWR6843 self-trigger, whose board takes it")
+    if full_capture and not save_dumps:
+        raise ValueError("full_capture needs save_dumps: without it the ring is not read back")
     # A poll from an earlier start would ask a monitor that is gone.
     _stop_iwr6843_setup_poller()
     try:
@@ -3891,6 +3910,9 @@ def init_iwr6843(
                 "ball_snr": ball_snr,
                 "veto_no_ball": veto_no_ball,
                 "full_capture": full_capture,
+                # The board's result is the shot; the ring is read back for the host
+                # pipeline (logged beside it) only when the dumps are kept.
+                "readback": save_dumps,
             }
         capture_monitor = capture_factory(
             config_path=config_path,
@@ -3984,6 +4006,8 @@ def init_iwr6843(
                 capture_monitor.onboard_tracking if self_trigger is not None else None
             ),
             "full_capture": full_capture,
+            "readback": save_dumps if self_trigger is not None else True,
+            "capture_format": _capture_format(config_path),
             "ball_detector": ball_detector,
             "tee_band_bins": tee_band_bins,
             "ball_snr": ball_snr,
@@ -5766,10 +5790,13 @@ def _snapshot_inclinometer_for_shot(shot: Shot) -> None:
             configured_tilt = math.degrees(iwr6843_runtime.calibration.tilt_rad)
             # Only the departure from the expected placement pitch corrects the designed
             # tilt; summing the raw reading double-counts on a housing that leans.
-            expected_pitch = (_expected_inclinometer_orientation() or {}).get("pitch_deg") or 0.0
-            effective_tilt = configured_tilt + (snapshot.calibrated_pitch_deg - expected_pitch)
+            effective_tilt = configured_tilt + _enclosure_pitch_change_deg(snapshot)
             data["configured_iwr_tilt_deg"] = round(configured_tilt, 3)
             data["effective_iwr_tilt_deg"] = round(effective_tilt, 3)
+            board_tilt = _iwr6843_board_tilt_deg()
+            if board_tilt is not None:
+                # the self-trigger's board measured at this tilt (trackCfg cal)
+                data["board_iwr_tilt_deg"] = round(board_tilt, 3)
             from .camera import camera_roll  # noqa: PLC0415
 
             # the board turns with the unit: the reading less its zero and expected roll
@@ -5962,8 +5989,578 @@ def _iwr_transfer_timing_fields(capture) -> dict:
     }
 
 
+def _iwr6843_board_tilt_deg() -> float | None:
+    """The pitch the self-trigger's board was started with (trackCfg cal), else None."""
+    if not getattr(iwr6843_runtime, "self_trigger_enabled", False):
+        return None
+    board = getattr(iwr6843_runtime.capture_monitor, "board_calibration", None)
+    pitch = getattr(board, "pitch_deg", None)
+    return None if pitch is None else float(pitch)
+
+
+# The OPS rolling buffer: 4096 samples in 32 pre-trigger segments (S#n).
+_OPS_BUFFER_SEGMENTS = 32
+_OPS_BUFFER_SAMPLES = 4096
+
+
+def _check_self_trigger_latency(shot: Shot, capture) -> None:
+    """Log how long after S! the OPS froze its buffer; warn past the pre-trigger.
+
+    In self-trigger mode the capture's trigger time is when the host read
+    the firmware notice and sent S!. The shot's ``impact_timestamp`` is the
+    OPS capture's trigger time (its clock-synced freeze, or inferred from the
+    first byte), not impact, so their difference is S! -> OPS freeze (positive:
+    the OPS froze after S!), not impact -> S!. A freeze later than the
+    pre-trigger window after S! leaves the impact outside the buffer.
+
+    The number is timestamp noise, not a latency measurement: in the
+    2026-11-01 studio session this line read 0.3 +/- 3.6 ms (n=44) while the
+    OPS J3 pin showed 0.17 +/- 0.01 ms. The pin is the measurement; this line
+    only catches a gross failure (a freeze tens of ms late).
+    """
+    if (
+        iwr6843_runtime is None
+        or not iwr6843_runtime.self_trigger_enabled
+        or capture is None
+        or shot.impact_timestamp is None
+    ):
+        return
+    segments = getattr(getattr(monitor, "trigger", None), "pre_trigger_segments", None)
+    sample_rate_ksps = getattr(monitor, "sample_rate_ksps", None)
+    freeze_ms = (shot.impact_timestamp - capture.trigger_timestamp) * 1000.0
+    if segments is None or not sample_rate_ksps:
+        logger.info("[SERVER] S! -> OPS freeze: %.1f ms", freeze_ms)
+        return
+    buffer_ms = _OPS_BUFFER_SAMPLES / sample_rate_ksps
+    budget_ms = segments / _OPS_BUFFER_SEGMENTS * buffer_ms
+    log = logger.warning if freeze_ms > budget_ms else logger.info
+    log(
+        "[SERVER] S! -> OPS freeze: %.1f ms (OPS pre-trigger %.1f ms)",
+        freeze_ms,
+        budget_ms,
+    )
+
+
+MPS_TO_MPH = 2.23694
+
+# (metric, row label, onboard->display scale, unit, decimals). Speeds are m/s
+# on the wire; angles are already degrees; spin_rate is shown as the firmware
+# sends it (no unit is defined for it yet).
+_ONBOARD_ROWS = (
+    ("ball_speed", "ball speed", MPS_TO_MPH, " mph", 1),
+    ("club_speed", "club speed", MPS_TO_MPH, " mph", 1),
+    ("vertical_launch", "launch V", 1.0, "°", 1),
+    ("horizontal_launch", "launch H", 1.0, "°", 1),
+    ("club_path", "club path", 1.0, "°", 1),
+    ("angle_of_attack", "attack", 1.0, "°", 1),
+    ("spin_rate", "spin rate", 1.0, "", 0),
+    ("spin_axis", "spin axis", 1.0, "°", 1),
+    ("impact_range", "impact range", 1.0, " m", 2),
+)
+
+
+def _fmt_onboard(value: float | None, unit: str, decimals: int) -> str:
+    return "-" if value is None else f"{value:.{decimals}f}{unit}"
+
+
+def _onboard_comparators(shot: Shot, measurement, club_path) -> dict[str, tuple[str, float | None]]:
+    """The OPS or host value each onboard metric is judged against, by metric name."""
+    host_path = getattr(club_path, "path_deg", None) if club_path is not None else None
+    path_source = "host"
+    if host_path is None and club_path is not None:
+        host_path = getattr(club_path, "candidate_path_deg", None)
+        path_source = "host cand"
+    return {
+        "ball_speed": ("OPS", shot.ball_speed_mph),
+        "club_speed": ("OPS", shot.club_speed_mph),
+        "vertical_launch": (
+            "host",
+            getattr(measurement, "angle_deg", None) if measurement is not None else None,
+        ),
+        "horizontal_launch": (
+            "host",
+            getattr(measurement, "horizontal_deg", None) if measurement is not None else None,
+        ),
+        "club_path": (path_source, host_path),
+        "angle_of_attack": (
+            "host cand",
+            getattr(club_path, "candidate_attack_angle_deg", None)
+            if club_path is not None
+            else None,
+        ),
+        "spin_rate": ("OPS", shot.spin_rpm),
+        "spin_axis": ("host", shot.spin_axis_deg),
+    }
+
+
+def _onboard_flags(metric) -> str:
+    flags = [
+        name
+        for name, on in (
+            ("IMPLAUSIBLE", metric.implausible),
+            ("fallback", metric.fallback),
+            ("radial", metric.radial_only),
+        )
+        if on
+    ]
+    return f" [{','.join(flags)}]" if flags else ""
+
+
+def format_onboard_comparison(shot: Shot, onboard, measurement, club_path) -> str:
+    """Every firmware metric beside the OPS or host value it is compared with.
+
+    One row per metric: the onboard value with its confidence, MEASURED /
+    ESTIMATED label and any doubt flags, then the comparator and the
+    onboard-minus-comparator delta. Unusable onboard values print with their
+    flags but no delta, so an implausible number is never read as agreement.
+    """
+    comparators = _onboard_comparators(shot, measurement, club_path)
+    lines = [
+        f"[SERVER] IWR6843 onboard shot {onboard.shot_id} v{onboard.version}: {onboard.verdict}, "
+        f"impact {onboard.impact_source}, club {onboard.club_points} pts / "
+        f"ball {onboard.ball_points} pts"
+        + (f", quality {','.join(sorted(onboard.quality))}" if onboard.quality else "")
+    ]
+    for name, label, scale, unit, decimals in _ONBOARD_ROWS:
+        metric = onboard.metrics.get(name)
+        if metric is None:
+            continue
+        value = metric.value * scale if metric.value is not None else None
+        row = f"  {label:<13}{_fmt_onboard(value, unit, decimals):>10}"
+        if value is not None:
+            row += f"  conf {metric.confidence:.2f} {metric.label}{_onboard_flags(metric)}"
+        if name in comparators:
+            source, other = comparators[name]
+            row = f"{row:<52}| {source} {_fmt_onboard(other, unit, decimals)}"
+            if metric.usable and other is not None:
+                row += f"  Δ {value - other:+.{decimals}f}"
+        lines.append(row)
+    ops_smash = shot.smash_factor
+    smash_row = f"  {'smash':<13}{_fmt_onboard(onboard.smash, '', 2):>10}"
+    smash_row = f"{smash_row:<52}| OPS {_fmt_onboard(ops_smash, '', 2)}"
+    if onboard.smash is not None and ops_smash is not None:
+        smash_row += f"  Δ {onboard.smash - ops_smash:+.2f}"
+    lines.append(smash_row)
+    fit = onboard.impact_fit
+    if fit:
+        tracks = ", ".join(
+            f"{track} {info['why']}"
+            + (f" {info['speed_mps'] * MPS_TO_MPH:.1f} mph" if info.get("speed_mps") else "")
+            for track, info in fit.get("tracks", {}).items()
+        )
+        lines.append(
+            f"  {'impact fit':<13}{fit.get('verdict')}"
+            f", refined-trigger {_fmt_onboard(fit.get('refined_minus_trigger_us'), ' us', 0)}"
+            f", spread {_fmt_onboard(fit.get('spread_us'), ' us', 0)}"
+            + (f", dropped {fit['dropped']}" if fit.get("dropped") else "")
+            + (", no lock" if fit.get("no_lock") else "")
+            + (f"; {tracks}" if tracks else "")
+        )
+    return "\n".join(lines)
+
+
+def _log_onboard_comparison(shot: Shot, onboard, measurement, club_path) -> None:
+    """Print the firmware's numbers beside the OPS and host pipeline's, one block per shot."""
+    logger.info("%s", format_onboard_comparison(shot, onboard, measurement, club_path))
+
+
+def capped_angle_confidence(confidence: float | None) -> float:
+    """A 0..1 angle confidence held under ANGLE_CONFIDENCE_CEILING; None reads 0."""
+    if confidence is None:
+        return 0.0
+    return round(min(ANGLE_CONFIDENCE_CEILING, max(0.0, float(confidence))), 3)
+
+
+def _launch_angle_withheld(metric) -> str | None:
+    """Why an onboard launch angle stays off the shot, or None when it goes on.
+
+    Stricter than Measurement.usable: a fallback means the configured tee
+    stood in for a locked ball, so the launch direction is a guess.
+    """
+    if metric.value is None:
+        return "missing"
+    if metric.implausible:
+        return "implausible"
+    if metric.fallback:
+        return "fallback"
+    return None
+
+
+def _onboard_tilt_correction_deg(shot: Shot) -> float:
+    """Effective minus the board's IWR tilt for this shot, 0 without an applied snapshot.
+
+    The board measured with the tilt it was started with (BoardCalibration
+    pitch: the configured tilt plus the enclosure's startup pitch change),
+    else the configured tilt. Tilt adds to every elevation, so the difference
+    adds to vertical launch and angle of attack.
+    """
+    data = shot.inclinometer
+    if not data or "iwr6843" not in (data.get("applied_to") or ()):
+        return 0.0
+    effective = data.get("effective_iwr_tilt_deg")
+    board = data.get("board_iwr_tilt_deg", data.get("configured_iwr_tilt_deg"))
+    if effective is None or board is None:
+        return 0.0
+    return float(effective) - float(board)
+
+
+def _apply_onboard_metrics(shot: Shot, onboard) -> None:
+    """Put the firmware's launch angles and club delivery on the shot.
+
+    Under the self-trigger the board is the only IWR source on the shot. The
+    host LCMF and club path pipeline runs only on a --iwr6843-save-dumps
+    readback and is logged beside the board's numbers, never published. Ball
+    speed stays the OPS measurement. Nothing from an invalid verdict and
+    nothing implausible is copied, nor a launch angle the board measured from
+    the fallback tee.
+
+    The board runs from its boresight at the tilt it started with, so the
+    horizontal launch and club path are reported in the kiosk's horizontal
+    frame (the target line once set) and the shot's inclinometer correction
+    is added to vertical launch and angle of attack.
+    """
+    if onboard.verdict == "invalid":
+        return
+    tilt_correction_deg = _onboard_tilt_correction_deg(shot)
+    vertical = onboard["vertical_launch"]
+    if _launch_angle_withheld(vertical) is None:
+        value = vertical.value + tilt_correction_deg
+        implausible = implausible_vertical_reason(value)
+        if implausible is not None:
+            # no struck ball leaves at it: withheld, the way a host angle is
+            logger.warning("[SERVER] Vertical launch withheld: onboard %s", implausible)
+            shot.launch_angle_vertical_reason = f"radar {implausible}"
+        else:
+            shot.launch_angle_vertical = value
+            shot.launch_angle_vertical_source = "radar"
+            _set_launch_producer(shot, "vertical", "iwr6843_onboard")
+            shot.launch_angle_vertical_confidence = capped_angle_confidence(vertical.confidence)
+            shot.launch_angle_confidence = shot.launch_angle_vertical_confidence
+            shot.angle_source = "radar"
+    horizontal = onboard["horizontal_launch"]
+    if _launch_angle_withheld(horizontal) is None:
+        shot.iwr6843_horizontal_deg = _reported_horizontal_deg(horizontal.value)
+        shot.iwr6843_horizontal_confidence = capped_angle_confidence(horizontal.confidence)
+        _put_launch_horizontal(
+            shot,
+            shot.iwr6843_horizontal_deg,
+            shot.iwr6843_horizontal_confidence,
+            "radar",
+            status=_iwr_azimuth_status(),
+            frame=_horizontal_frame(),
+            producer="iwr6843_onboard",
+        )
+    path = onboard["club_path"]
+    if path.usable:
+        shot.experimental_club_path_deg = round(_reported_horizontal_deg(path.value), 1)
+        shot.experimental_club_path_status = "onboard"
+        shot.experimental_club_path_frame = _horizontal_frame()
+    attack = onboard["angle_of_attack"]
+    if attack.usable:
+        shot.experimental_attack_angle_deg = round(attack.value + tilt_correction_deg, 1)
+        shot.experimental_attack_angle_status = "onboard"
+
+
+def _fill_club_speed_from_onboard(shot: Shot, onboard) -> None:
+    """The board's usable club speed when the OPS found no club peak.
+
+    Only a gap is filled: an OPS club speed is never replaced, and nothing
+    from an invalid verdict or an implausible value is used.
+    """
+    if shot.club_speed_mph is not None or onboard.verdict == "invalid":
+        return
+    club = onboard["club_speed"]
+    if not club.usable:
+        return
+    shot.club_speed_mph = club.value * MPS_TO_MPH
+    shot.club_speed_source = "iwr6843"
+    logger.info("[SERVER] IWR6843 club speed fills the OPS gap: %.1f mph", shot.club_speed_mph)
+
+
+def _emit_onboard_trigger_status(shot: Shot, onboard, capture) -> None:
+    """The trigger row's IWR state, from the board's result: the shot's only IWR source."""
+    if onboard is None:
+        if capture.valid and not capture.onboard_only:
+            # The board had no RESULT packet ready, but the readback arrived
+            # and is saved: the capture did not fail, only the onboard
+            # metrics are missing.
+            _emit_iwr6843_trigger_status(
+                shot,
+                state="no_onboard",
+                reason=f"no onboard result; readback #{capture.sequence} saved",
+            )
+            return
+        _emit_iwr6843_trigger_status(
+            shot, state="error", reason=capture.error or "no onboard result"
+        )
+        return
+    if onboard.verdict == "invalid":
+        _emit_iwr6843_trigger_status(shot, state="rejected", reason="onboard verdict invalid")
+        return
+    withheld = _launch_angle_withheld(onboard["vertical_launch"])
+    if withheld is None and shot.launch_angle_vertical is None:
+        withheld = "implausible"
+    if withheld is not None:
+        _emit_iwr6843_trigger_status(shot, state="rejected", reason=f"vertical_launch {withheld}")
+        return
+    _emit_iwr6843_trigger_status(
+        shot, state="accepted", reason="accepted", angle_deg=shot.launch_angle_vertical
+    )
+
+
+def _log_host_readback(capture, measurement, club_path) -> None:
+    """What the host pipeline made of a self-trigger readback. Logged only, never on the shot."""
+    if capture.onboard_only:
+        return
+    if not capture.valid:
+        logger.warning("[SERVER] IWR6843 readback #%d failed: %s", capture.sequence, capture.error)
+        return
+    if measurement is None:
+        logger.warning("[SERVER] IWR6843 readback had no LCMF measurement")
+    elif measurement.accepted:
+        horizontal_deg = getattr(measurement, "horizontal_deg", None)
+        if horizontal_deg is not None:
+            logger.info(
+                "[SERVER] IWR6843 host TX2 horizontal proxy: %.2f° (coherence %.0f%%, status=%s)",
+                horizontal_deg,
+                (getattr(measurement, "horizontal_confidence", None) or 0.0) * 100,
+                getattr(measurement, "horizontal_status", None),
+            )
+        logger.info(
+            "[SERVER] IWR6843 host LCMF launch: %.2f° "
+            "(%d snapshots/%d frames, component std %.2f°)",
+            measurement.angle_deg,
+            measurement.n_snapshots,
+            measurement.n_frames,
+            measurement.component_std_deg,
+        )
+    else:
+        logger.info("[SERVER] IWR6843 host LCMF withheld angle: %s", measurement.status)
+    if club_path is not None and club_path.accepted:
+        logger.info(
+            "[SERVER] IWR6843 host club path: %.2f° (confidence %.2f, %d frames)",
+            club_path.path_deg,
+            club_path.confidence or 0.0,
+            club_path.n_frames,
+        )
+
+
+def _publish_onboard_iwr_result(shot: Shot, shot_result, session_log) -> None:
+    """The self-trigger's shot: the board's own result, checked against the OPS.
+
+    The host pipeline's measurement and club path (from a readback, when
+    --iwr6843-save-dumps asked for one) are only logged beside it.
+    """
+    capture = shot_result.capture
+    measurement = shot_result.measurement
+    club_path = getattr(shot_result, "club_path", None)
+    _check_self_trigger_latency(shot, capture)
+    if capture is None:
+        logger.warning("[SERVER] IWR6843 capture timed out; preserving OPS shot")
+        _emit_iwr6843_trigger_status(
+            shot, state="error", reason="no capture matched the OPS impact timestamp"
+        )
+        return
+    _log_host_readback(capture, measurement, club_path)
+    onboard = getattr(shot_result, "onboard", None)
+    if onboard is None:
+        logger.warning(
+            "[SERVER] IWR6843 capture #%d carried no onboard result; preserving OPS shot",
+            capture.sequence,
+        )
+    else:
+        shot.iwr6843_onboard = onboard.to_dict()
+        _log_onboard_comparison(shot, onboard, measurement, club_path)
+        # The OPS stays the validator: its speeds and the IWR's, never
+        # averaged. Built before the club-speed fill, so a filled club speed
+        # is never checked against itself.
+        from .iwr6843.ops_compare import OpsComparison  # pylint: disable=import-outside-toplevel
+
+        shot.iwr6843_ops_check = OpsComparison.from_shot(
+            shot, onboard, capture_format=iwr6843_runtime_config.get("capture_format")
+        ).to_dict()
+        if session_log:
+            session_log.log_iwr_ops_comparison(shot.iwr6843_ops_check)
+        _apply_onboard_metrics(shot, onboard)
+        _fill_club_speed_from_onboard(shot, onboard)
+    _emit_onboard_trigger_status(shot, onboard, capture)
+
+
+def _publish_host_iwr_result(shot: Shot, shot_result) -> None:
+    """The sound gate's shot: the host LCMF pipeline's launch and club delivery."""
+    capture = shot_result.capture
+    measurement = shot_result.measurement
+    club_path = getattr(shot_result, "club_path", None)
+    if capture is None:
+        logger.warning("[SERVER] IWR6843 capture timed out; preserving OPS shot")
+        _emit_iwr6843_trigger_status(
+            shot,
+            state="error",
+            reason="no capture matched the OPS impact timestamp",
+        )
+    elif not capture.valid and measurement is None:
+        # a failed transfer whose recovered frames gave a measurement goes on below,
+        # labelled iwr_partial by its status
+        logger.warning(
+            "[SERVER] IWR6843 capture #%d failed: %s; preserving OPS shot",
+            capture.sequence,
+            capture.error,
+        )
+        _emit_iwr6843_trigger_status(
+            shot,
+            state="error",
+            reason=capture.error or "invalid IWR6843 capture",
+        )
+    elif measurement is None:
+        withheld_reason = getattr(shot_result, "withheld_reason", None)
+        reason = withheld_reason or "no LCMF measurement"
+        logger.warning("[SERVER] IWR6843 capture had no LCMF measurement: %s", reason)
+        _emit_iwr6843_trigger_status(
+            shot,
+            state="withheld" if withheld_reason else "rejected",
+            reason=reason,
+        )
+    elif measurement.accepted:
+        # an ambiguous track's launch is estimated (source_labels.shot_launch_label)
+        shot.iwr6843_launch_status = getattr(measurement, "status", None)
+        implausible_vertical = implausible_vertical_reason(measurement.angle_deg)
+        if implausible_vertical is not None:
+            # no struck ball leaves at it: withheld, the way a horizontal is
+            logger.warning("[SERVER] Vertical launch withheld: radar %s", implausible_vertical)
+            shot.launch_angle_vertical_reason = f"radar {implausible_vertical}"
+        else:
+            shot.launch_angle_vertical = measurement.angle_deg
+            # Device-level provenance is retained in iwr6843_capture. The
+            # public Shot contract uses "radar" for all measured radar angles.
+            shot.launch_angle_vertical_source = "radar"
+            _set_launch_producer(shot, "vertical", "iwr6843")
+            shot.scene_heights["iwr_fit"]["outputs"].append("launch_vertical")
+            shot.launch_angle_vertical_confidence = vertical_confidence(measurement)
+            shot.launch_angle_confidence = shot.launch_angle_vertical_confidence
+        shot.angle_source = "radar"
+        horizontal_deg = getattr(measurement, "horizontal_deg", None)
+        horizontal_confidence = getattr(measurement, "horizontal_confidence", None)
+        horizontal_status = getattr(measurement, "horizontal_status", None)
+        from .iwr6843.runtime import (  # noqa: PLC0415
+            LOW_COHERENCE_HORIZONTAL_STATUSES,
+            camera_horizontal_input,
+        )
+
+        fused_horizontal, fused_confidence = camera_horizontal_input(measurement)
+        horizontal_frame = getattr(measurement, "horizontal_frame", None) or (_horizontal_frame())
+        if fused_horizontal is not None:
+            shot.iwr6843_horizontal_deg = fused_horizontal
+            shot.iwr6843_horizontal_confidence = fused_confidence
+            _put_launch_horizontal(
+                shot,
+                fused_horizontal,
+                fused_confidence,
+                "radar",
+                status=_iwr_azimuth_status(),
+                frame=horizontal_frame,
+                producer="iwr6843",
+            )
+        elif horizontal_deg is not None:
+            # Unqualified diagnostics retain their reason and never enter camera fusion.
+            _put_launch_horizontal(
+                shot,
+                horizontal_deg,
+                horizontal_confidence_from(horizontal_confidence),
+                "radar_low_coherence"
+                if horizontal_status in LOW_COHERENCE_HORIZONTAL_STATUSES
+                else "radar_model_unqualified",
+                status=_iwr_azimuth_status(),
+                frame=horizontal_frame,
+                producer="iwr6843",
+            )
+            logger.info(
+                "[SERVER] IWR6843 TX2 horizontal proxy: %.2f° (coherence %.0f%%, status=%s)",
+                horizontal_deg,
+                (horizontal_confidence or 0.0) * 100,
+                horizontal_status,
+            )
+        if ((shot.input_sources or {}).get("launch_producers") or {}).get(
+            "horizontal"
+        ) == "iwr6843":
+            shot.scene_heights["iwr_fit"]["outputs"].append("launch_horizontal")
+        logger.info(
+            "[SERVER] IWR6843 LCMF launch: %.2f° (%d snapshots/%d frames, component std %.2f°)",
+            measurement.angle_deg,
+            measurement.n_snapshots,
+            measurement.n_frames,
+            measurement.component_std_deg,
+        )
+        _emit_iwr6843_trigger_status(
+            shot,
+            state="accepted",
+            reason="accepted",
+            angle_deg=measurement.angle_deg,
+        )
+    else:
+        logger.warning(
+            "[SERVER] IWR6843 LCMF withheld angle: %s",
+            measurement.status,
+        )
+        _emit_iwr6843_trigger_status(
+            shot,
+            state="rejected",
+            reason=measurement.status,
+        )
+
+    # IWR club path/AoA remain experimental even when their internal
+    # quality gates accept them. Publish them through the normal UI path,
+    # but never populate the canonical club fields or silently label them
+    # as production radar measurements.
+    if club_path is not None:
+        shot.scene_heights["iwr_fit"]["club_anchor_alignment"] = getattr(
+            club_path, "club_anchor_alignment", None
+        )
+        shot.iwr6843_club_range_evidence = getattr(club_path, "range_evidence", None)
+        accepted_path = club_path.path_deg if club_path.accepted else None
+        candidate_path = (
+            accepted_path
+            if accepted_path is not None
+            else getattr(club_path, "candidate_path_deg", None)
+        )
+        candidate_attack = getattr(club_path, "candidate_attack_angle_deg", None)
+        candidate_path_status = getattr(club_path, "candidate_path_status", None)
+        shot.experimental_club_path_status = (
+            (_iwr_azimuth_status() or club_path.status)
+            if accepted_path is not None
+            else (
+                candidate_path_status
+                if candidate_path_status not in (None, "candidate_available")
+                else club_path.status
+            )
+        )
+        shot.experimental_attack_angle_status = (
+            getattr(club_path, "attack_angle_status", None) or club_path.status
+        )
+        if candidate_path is not None:
+            shot.experimental_club_path_deg = round(candidate_path, 1)
+            shot.scene_heights["iwr_fit"]["outputs"].append("club_path")
+            shot.experimental_club_path_frame = (
+                getattr(club_path, "club_path_frame", None) or _horizontal_frame()
+            )
+        if candidate_attack is not None:
+            shot.experimental_attack_angle_deg = round(candidate_attack, 1)
+            shot.scene_heights["iwr_fit"]["outputs"].append("attack_angle")
+        if accepted_path is not None:
+            logger.info(
+                "[SERVER] Experimental IWR6843 club path: %.2f° (confidence %.2f, %d frames)",
+                accepted_path,
+                club_path.confidence or 0.0,
+                club_path.n_frames,
+            )
+
+
 def _process_iwr6843_angle(shot: Shot) -> float | None:
-    """Apply a correlated LCMF result without risking the OPS shot."""
+    """Apply the correlated IWR result without risking the OPS shot.
+
+    With the self-trigger the board's own result is published
+    (_publish_onboard_iwr_result); otherwise the host LCMF pipeline's
+    (_publish_host_iwr_result).
+    """
     if iwr6843_runtime is None or shot.mode == "mock":
         return None
 
@@ -6111,6 +6708,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                     if iwr_runtime_config_snapshot is not None
                     else None
                 ),
+                fire_record=getattr(capture, "fire_record", None),
                 launch_range=shot.iwr_launch_range,
                 ball_range={
                     "ball_range_m": shot.ball_range_m,
@@ -6121,169 +6719,10 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 },
             )
 
-        if capture is None:
-            logger.warning("[SERVER] IWR6843 capture timed out; preserving OPS shot")
-            _emit_iwr6843_trigger_status(
-                shot,
-                state="error",
-                reason="no capture matched the OPS impact timestamp",
-            )
-        elif not capture.valid and measurement is None:
-            # a failed transfer whose recovered frames gave a measurement goes on below,
-            # labelled iwr_partial by its status
-            logger.warning(
-                "[SERVER] IWR6843 capture #%d failed: %s; preserving OPS shot",
-                capture.sequence,
-                capture.error,
-            )
-            _emit_iwr6843_trigger_status(
-                shot,
-                state="error",
-                reason=capture.error or "invalid IWR6843 capture",
-            )
-        elif measurement is None:
-            withheld_reason = getattr(shot_result, "withheld_reason", None)
-            reason = withheld_reason or "no LCMF measurement"
-            logger.warning("[SERVER] IWR6843 capture had no LCMF measurement: %s", reason)
-            _emit_iwr6843_trigger_status(
-                shot,
-                state="withheld" if withheld_reason else "rejected",
-                reason=reason,
-            )
-        elif measurement.accepted:
-            # an ambiguous track's launch is estimated (source_labels.shot_launch_label)
-            shot.iwr6843_launch_status = getattr(measurement, "status", None)
-            implausible_vertical = implausible_vertical_reason(measurement.angle_deg)
-            if implausible_vertical is not None:
-                # no struck ball leaves at it: withheld, the way a horizontal is
-                logger.warning("[SERVER] Vertical launch withheld: radar %s", implausible_vertical)
-                shot.launch_angle_vertical_reason = f"radar {implausible_vertical}"
-            else:
-                shot.launch_angle_vertical = measurement.angle_deg
-                # Device-level provenance is retained in iwr6843_capture. The
-                # public Shot contract uses "radar" for all measured radar angles.
-                shot.launch_angle_vertical_source = "radar"
-                _set_launch_producer(shot, "vertical", "iwr6843")
-                shot.scene_heights["iwr_fit"]["outputs"].append("launch_vertical")
-                shot.launch_angle_vertical_confidence = vertical_confidence(measurement)
-                shot.launch_angle_confidence = shot.launch_angle_vertical_confidence
-            shot.angle_source = "radar"
-            horizontal_deg = getattr(measurement, "horizontal_deg", None)
-            horizontal_confidence = getattr(measurement, "horizontal_confidence", None)
-            horizontal_status = getattr(measurement, "horizontal_status", None)
-            from .iwr6843.runtime import (  # noqa: PLC0415
-                LOW_COHERENCE_HORIZONTAL_STATUSES,
-                camera_horizontal_input,
-            )
-
-            fused_horizontal, fused_confidence = camera_horizontal_input(measurement)
-            horizontal_frame = getattr(measurement, "horizontal_frame", None) or (
-                _horizontal_frame()
-            )
-            if fused_horizontal is not None:
-                shot.iwr6843_horizontal_deg = fused_horizontal
-                shot.iwr6843_horizontal_confidence = fused_confidence
-                _put_launch_horizontal(
-                    shot,
-                    fused_horizontal,
-                    fused_confidence,
-                    "radar",
-                    status=_iwr_azimuth_status(),
-                    frame=horizontal_frame,
-                    producer="iwr6843",
-                )
-            elif horizontal_deg is not None:
-                # Unqualified diagnostics retain their reason and never enter camera fusion.
-                _put_launch_horizontal(
-                    shot,
-                    horizontal_deg,
-                    horizontal_confidence_from(horizontal_confidence),
-                    "radar_low_coherence"
-                    if horizontal_status in LOW_COHERENCE_HORIZONTAL_STATUSES
-                    else "radar_model_unqualified",
-                    status=_iwr_azimuth_status(),
-                    frame=horizontal_frame,
-                    producer="iwr6843",
-                )
-                logger.info(
-                    "[SERVER] IWR6843 TX2 horizontal proxy: %.2f° (coherence %.0f%%, status=%s)",
-                    horizontal_deg,
-                    (horizontal_confidence or 0.0) * 100,
-                    horizontal_status,
-                )
-            if ((shot.input_sources or {}).get("launch_producers") or {}).get(
-                "horizontal"
-            ) == "iwr6843":
-                shot.scene_heights["iwr_fit"]["outputs"].append("launch_horizontal")
-            logger.info(
-                "[SERVER] IWR6843 LCMF launch: %.2f° (%d snapshots/%d frames, component std %.2f°)",
-                measurement.angle_deg,
-                measurement.n_snapshots,
-                measurement.n_frames,
-                measurement.component_std_deg,
-            )
-            _emit_iwr6843_trigger_status(
-                shot,
-                state="accepted",
-                reason="accepted",
-                angle_deg=measurement.angle_deg,
-            )
+        if getattr(iwr6843_runtime, "self_trigger_enabled", False):
+            _publish_onboard_iwr_result(shot, shot_result, session_log)
         else:
-            logger.warning(
-                "[SERVER] IWR6843 LCMF withheld angle: %s",
-                measurement.status,
-            )
-            _emit_iwr6843_trigger_status(
-                shot,
-                state="rejected",
-                reason=measurement.status,
-            )
-
-        # IWR club path/AoA remain experimental even when their internal
-        # quality gates accept them. Publish them through the normal UI path,
-        # but never populate the canonical club fields or silently label them
-        # as production radar measurements.
-        if club_path is not None:
-            shot.scene_heights["iwr_fit"]["club_anchor_alignment"] = getattr(
-                club_path, "club_anchor_alignment", None
-            )
-            shot.iwr6843_club_range_evidence = getattr(club_path, "range_evidence", None)
-            accepted_path = club_path.path_deg if club_path.accepted else None
-            candidate_path = (
-                accepted_path
-                if accepted_path is not None
-                else getattr(club_path, "candidate_path_deg", None)
-            )
-            candidate_attack = getattr(club_path, "candidate_attack_angle_deg", None)
-            candidate_path_status = getattr(club_path, "candidate_path_status", None)
-            shot.experimental_club_path_status = (
-                (_iwr_azimuth_status() or club_path.status)
-                if accepted_path is not None
-                else (
-                    candidate_path_status
-                    if candidate_path_status not in (None, "candidate_available")
-                    else club_path.status
-                )
-            )
-            shot.experimental_attack_angle_status = (
-                getattr(club_path, "attack_angle_status", None) or club_path.status
-            )
-            if candidate_path is not None:
-                shot.experimental_club_path_deg = round(candidate_path, 1)
-                shot.scene_heights["iwr_fit"]["outputs"].append("club_path")
-                shot.experimental_club_path_frame = (
-                    getattr(club_path, "club_path_frame", None) or _horizontal_frame()
-                )
-            if candidate_attack is not None:
-                shot.experimental_attack_angle_deg = round(candidate_attack, 1)
-                shot.scene_heights["iwr_fit"]["outputs"].append("attack_angle")
-            if accepted_path is not None:
-                logger.info(
-                    "[SERVER] Experimental IWR6843 club path: %.2f° (confidence %.2f, %d frames)",
-                    accepted_path,
-                    club_path.confidence or 0.0,
-                    club_path.n_frames,
-                )
+            _publish_host_iwr_result(shot, shot_result)
     except Exception as error:  # pylint: disable=broad-exception-caught
         logger.warning("[SERVER] IWR6843 processing error: %s", error, exc_info=True)
         log_session_error(
@@ -10773,7 +11212,7 @@ def build_parser():
         action="store_true",
         help="Transfer all IWR samples instead of selected cells, for diagnosis "
         "(about 7 seconds per shot on the default profile). Requires "
-        "--iwr6843-self-trigger",
+        "--iwr6843-self-trigger and saved dumps (--iwr6843-save-dumps or --debug)",
     )
     parser.add_argument(
         "--no-iwr6843-onboard-track",
