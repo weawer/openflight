@@ -67,7 +67,13 @@ class BoardCalibration:  # pylint: disable=too-many-instance-attributes
         return cls(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, (0.0,) * N_ELEMENTS, (1.0,) * N_ELEMENTS)
 
     @classmethod
-    def from_calibration(cls, cal: Calibration) -> BoardCalibration:
+    def from_calibration(
+        cls, cal: Calibration, *, radar_height_m: float | None = None
+    ) -> BoardCalibration:
+        """The board's values for ``cal``; ``radar_height_m``, when given (the
+        enclosure's rig file), is the mount height instead of the calibration's.
+        Without either the height is unknown and this raises."""
+        height = cal.radar_height_m if radar_height_m is None else radar_height_m
         correction = np.asarray(cal.elem_correction, dtype=complex)
         return cls(
             pitch_deg=math.degrees(cal.tilt_rad),
@@ -78,13 +84,15 @@ class BoardCalibration:  # pylint: disable=too-many-instance-attributes
             range_bias_m=float(cal.range_bias_m),
             elem_phase_rad=tuple(float(-np.angle(c)) for c in correction),
             elem_gain=tuple(float(1.0 / abs(c)) for c in correction),
-            radar_height_m=float(cal.radar_height_m),
+            radar_height_m=float(height),
             tee_ball_height_m=float(cal.tee_ball_height_m),
         )
 
     @classmethod
-    def from_file(cls, path: str | Path) -> BoardCalibration:
-        return cls.from_calibration(Calibration.load(str(path)))
+    def from_file(
+        cls, path: str | Path, *, radar_height_m: float | None = None
+    ) -> BoardCalibration:
+        return cls.from_calibration(Calibration.load(str(path)), radar_height_m=radar_height_m)
 
     @property
     def is_identity(self) -> bool:

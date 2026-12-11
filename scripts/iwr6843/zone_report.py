@@ -25,6 +25,7 @@ from openflight.iwr6843.board_calibration import BoardCalibration
 from openflight.iwr6843.calibration import resolve_calibration_path
 from openflight.iwr6843.swing_zone import SwingZone
 from openflight.iwr6843.zone_report import format_totals, run_report, totals
+from openflight.rig_geometry import rig_radar_height_m
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.add_argument(f"--{name}", type=float, default=None, help=help_text)
     parser.add_argument("--json", type=Path, default=None, help="write per-recording results here")
+    parser.add_argument(
+        "--rig-geometry",
+        type=Path,
+        default=None,
+        help="enclosure rig file the radar height comes from "
+        "(default: the kiosk's, config/enclosure_v3_rig_geometry.json)",
+    )
     args = parser.parse_args(argv)
 
     directories = args.dir or [fr.RECORDINGS_DIR, fr.RECORDINGS_DIR / "golfer_2026-09"]
@@ -62,7 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         min_height_m=args.min_height_m,
         max_height_m=args.max_height_m,
     )
-    results = run_report(directories, zone, BoardCalibration.from_file(cal_path))
+    board = BoardCalibration.from_file(
+        cal_path, radar_height_m=rig_radar_height_m(args.rig_geometry)
+    )
+    results = run_report(directories, zone, board)
     print(format_totals(results))
     if args.json is not None:
         payload = {

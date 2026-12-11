@@ -28,6 +28,7 @@ from openflight.iwr6843.azimuth_check import (
 )
 from openflight.iwr6843.board_calibration import BoardCalibration
 from openflight.iwr6843.calibration import BOARD_CAL_PATH, resolve_calibration_path
+from openflight.rig_geometry import rig_radar_height_m
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,12 +55,21 @@ def main(argv: list[str] | None = None) -> int:
         help=f"save the calibration with the fitted azimuth offset as this board's ({BOARD_CAL_PATH}), "
         "or to the path given; an existing file is kept as <name>.prev",
     )
+    parser.add_argument(
+        "--rig-geometry",
+        type=Path,
+        default=None,
+        help="enclosure rig file the radar height comes from "
+        "(default: the kiosk's, config/enclosure_v3_rig_geometry.json)",
+    )
     args = parser.parse_args(argv)
 
     manifest = Manifest.load(args.manifest)
     cal_path = resolve_calibration_path(args.cal)
     print(f"Calibration: {cal_path}")
-    board = BoardCalibration.from_file(cal_path)
+    board = BoardCalibration.from_file(
+        cal_path, radar_height_m=rig_radar_height_m(args.rig_geometry)
+    )
     report = run_check(manifest, board)
     print(format_report(report))
 

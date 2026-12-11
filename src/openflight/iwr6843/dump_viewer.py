@@ -44,6 +44,7 @@ from openflight.iwr6843.swing_zone import (
     zone_summary,
 )
 from openflight.iwr6843.tracking import RANGE_SPAN_M, same_tx_loop_period_s
+from openflight.rig_geometry import rig_radar_height_m
 
 _TRIGGER_CFG = re.compile(r"triggerCfg\s+(\d+)\s+([0-9.]+)\s+(\d+)")
 # Floor for log power so empty bins plot instead of turning into -inf.
@@ -74,6 +75,9 @@ class ViewerOptions:  # pylint: disable=too-many-instance-attributes
     # reference) for the elements, azimuth offset, range bias and radar
     # height, so positions are the board's; pitch_deg above still sets the tilt.
     board_calibration: bool = True
+    # The antenna's height above the floor; None: the kiosk's rig file's
+    # (rig_geometry.DEFAULT_RIG_GEOMETRY_PATH), as the kiosk itself uses.
+    radar_height_m: float | None = None
     ball_height_m: float = 0.04
     # The swing zone (l3_zone.h); None keeps the firmware's starting value.
     zone_short_m: float | None = None
@@ -281,11 +285,13 @@ def _impact_fit_json(result: fr.ReplayResult) -> dict | None:
 
 def board_for(options: ViewerOptions) -> BoardCalibration:
     """The calibration a run uses: this board's (as the kiosk loads it) or
-    identity elements, with the page's pitch either way."""
+    identity elements, with the page's pitch either way, mounted at the rig
+    file's radar height unless the page gives one."""
+    height = rig_radar_height_m() if options.radar_height_m is None else options.radar_height_m
     board = (
-        BoardCalibration.from_file(resolve_calibration_path())
+        BoardCalibration.from_file(resolve_calibration_path(), radar_height_m=height)
         if options.board_calibration
-        else BoardCalibration.identity()
+        else replace(BoardCalibration.identity(), radar_height_m=height)
     )
     return replace(board, pitch_deg=options.pitch_deg)
 

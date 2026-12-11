@@ -340,3 +340,26 @@ class TestTheOpsPosition:
             )
             is None
         )
+
+
+def test_the_default_rig_is_the_kiosks_and_gives_the_radar_height():
+    from openflight.rig_geometry import DEFAULT_RIG_GEOMETRY_PATH, RigGeometry, rig_radar_height_m
+
+    assert DEFAULT_RIG_GEOMETRY_PATH.name == "enclosure_v3_rig_geometry.json"
+    expected = RigGeometry.from_json(DEFAULT_RIG_GEOMETRY_PATH).enclosure_setup().radar_height_m
+    assert expected is not None
+    assert rig_radar_height_m() == pytest.approx(expected)
+    assert rig_radar_height_m(DEFAULT_RIG_GEOMETRY_PATH) == pytest.approx(expected)
+
+
+def test_a_rig_that_cannot_place_the_radar_refuses_to_give_a_height(tmp_path):
+    import json
+
+    from openflight.rig_geometry import DEFAULT_RIG_GEOMETRY_PATH, rig_radar_height_m
+
+    data = json.loads(DEFAULT_RIG_GEOMETRY_PATH.read_text())
+    data["lens_height_above_floor_mm"] = None
+    path = tmp_path / "rig.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="radar height"):
+        rig_radar_height_m(path)

@@ -28,6 +28,9 @@ from openflight.iwr6843.board_calibration import BoardCalibration
 from openflight.iwr6843.music import steer
 from openflight.iwr6843.tracking import CHIRP_PERIOD_S, RANGE_SPAN_M
 
+# The mount height is the rig file's, never the calibration's; any value serves here.
+HEIGHT_M = 0.05
+
 NTX, NRX, LOOPS, FRAMES = 3, 4, 4, 6
 FIRST_BIN, BINS = 10, 53
 BIN_M = RANGE_SPAN_M / fr.DEFAULT_FFT_SIZE
@@ -375,7 +378,9 @@ def test_the_written_calibration_carries_the_offset_and_where_it_came_from(tmp_p
     board_raw = json.loads(Path(REFERENCE).read_text(encoding="utf-8"))
     path = tmp_path / "cal.json"
     path.write_text(json.dumps(ac.calibration_with_offset(board_raw, fit, path)), encoding="utf-8")
-    assert BoardCalibration.from_file(path).az_offset_rad == pytest.approx(0.25)
+    assert BoardCalibration.from_file(path, radar_height_m=HEIGHT_M).az_offset_rad == pytest.approx(
+        0.25
+    )
 
 
 def test_without_a_fit_the_report_says_what_it_used(lib):
@@ -426,7 +431,9 @@ def test_save_makes_it_this_boards_calibration(cli):
     run, tmp_path, board_path, _ = cli
     assert run(GOOD_FIT, "--save") == 0
     assert json.loads((tmp_path / "azimuth_check_report.json").read_text())["fit"]["slope_ok"]
-    assert BoardCalibration.from_file(board_path).az_offset_rad == pytest.approx(-0.3)
+    assert BoardCalibration.from_file(
+        board_path, radar_height_m=HEIGHT_M
+    ).az_offset_rad == pytest.approx(-0.3)
 
 
 def test_save_keeps_the_previous_board_calibration(cli):
@@ -436,14 +443,18 @@ def test_save_keeps_the_previous_board_calibration(cli):
     second = ac.OffsetFit(offset_rad=0.2, median_abs_error_m=0.02, slope=1.0, captures=5)
     assert run(second, "--save") == 0
     assert board_path.with_name(board_path.name + ".prev").read_text(encoding="utf-8") == first
-    assert BoardCalibration.from_file(board_path).az_offset_rad == pytest.approx(0.2)
+    assert BoardCalibration.from_file(
+        board_path, radar_height_m=HEIGHT_M
+    ).az_offset_rad == pytest.approx(0.2)
 
 
 def test_save_to_a_path_writes_there_instead(cli):
     run, tmp_path, board_path, _ = cli
     out = tmp_path / "elsewhere.json"
     assert run(GOOD_FIT, "--save", str(out)) == 0
-    assert BoardCalibration.from_file(out).az_offset_rad == pytest.approx(-0.3)
+    assert BoardCalibration.from_file(out, radar_height_m=HEIGHT_M).az_offset_rad == pytest.approx(
+        -0.3
+    )
     assert not board_path.exists()
 
 

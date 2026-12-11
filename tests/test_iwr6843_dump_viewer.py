@@ -371,6 +371,25 @@ def test_the_viewer_uses_this_boards_calibration_unless_told_not_to(monkeypatch,
     assert plain.pitch_deg == pytest.approx(12.0)
 
 
+def test_the_viewer_places_the_board_at_the_kiosks_rig_height_unless_given_one():
+    """Merge with fusion: the mount height is the rig file's, for the board's
+    calibration and the identity elements alike; the page may set its own."""
+    from openflight.rig_geometry import (  # pylint: disable=import-outside-toplevel
+        rig_radar_height_m,
+    )
+
+    rig_height = rig_radar_height_m()
+    for board_calibration in (True, False):
+        board = dv.board_for(dv.ViewerOptions(board_calibration=board_calibration))
+        assert board.radar_height_m == pytest.approx(rig_height)
+        given = dv.board_for(
+            dv.ViewerOptions.from_mapping(
+                {"board_calibration": str(board_calibration).lower(), "radar_height_m": "0.21"}
+            )
+        )
+        assert given.radar_height_m == pytest.approx(0.21)
+
+
 def test_zone_options_parse_from_the_page():
     options = dv.ViewerOptions.from_mapping(
         {"zone_half_width_m": "0.25", "zone_max_height_m": "", "board_calibration": "false"}

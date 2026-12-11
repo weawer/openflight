@@ -13,6 +13,11 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Mapping
 
+# The enclosure start-kiosk.sh passes as --rig-geometry unless told otherwise.
+DEFAULT_RIG_GEOMETRY_PATH = (
+    Path(__file__).resolve().parents[2] / "config" / "enclosure_v3_rig_geometry.json"
+)
+
 SPEED_OF_SOUND_M_S = 343.0  # 20 C; the acoustic walk-back's default
 
 # TI xWR6843LEVM (PROC116A) patch centres, ECAD frame, mm (TI swrr178/swrr179).
@@ -427,3 +432,18 @@ class ExpectedOrientation:
             "provenance": dict(self.provenance),
             "rig_provenance": self.rig_provenance,
         }
+
+
+def rig_radar_height_m(path: str | Path | None = None) -> float:
+    """The IWR's height above the floor from a rig file (the kiosk's by default).
+
+    The one source of the radar height for tools that run without the kiosk, as
+    for the kiosk itself; raises when the rig cannot place the radar.
+    """
+    rig_path = DEFAULT_RIG_GEOMETRY_PATH if path is None else Path(path)
+    setup = RigGeometry.from_json(rig_path).enclosure_setup()
+    if setup.radar_height_m is None:
+        raise ValueError(
+            f"{rig_path} cannot give the IWR6843 radar height: missing {', '.join(setup.missing)}"
+        )
+    return float(setup.radar_height_m)

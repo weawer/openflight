@@ -138,6 +138,7 @@
       <label>height (m) <input type="number" id="zone_min_height_m" step="0.05" placeholder="-0.1"></label>
       <label>to <input type="number" id="zone_max_height_m" step="0.05" placeholder="1.2"></label>
       <label>ball height (m) <input type="number" id="ball_height_m" step="0.005" min="0"></label>
+      <label>radar height (m) <input type="number" id="radar_height_m" step="0.005" min="0" placeholder="rig file"></label>
     </div>
     <div class="row"><button id="useFreeze" title="Treat the recorded freeze as impact so the ball tracker runs from it">post = freeze frame</button></div>
     </details>
@@ -252,7 +253,7 @@ const C = {};
   .forEach((k) => (C[k] = css("--" + k)));
 const OPTS = ["tee_bin", "dest_bin", "snr", "ball_snr", "stat", "subbin",
   "post_from_frame", "pitch_deg", "band_bins", "stop_at_fire", "tee_range_m", "array_depth_m",
-  "ball_hypotheses", "board_calibration", "ball_height_m", "zone_short_m", "zone_past_m",
+  "ball_hypotheses", "board_calibration", "ball_height_m", "radar_height_m", "zone_short_m", "zone_past_m",
   "zone_half_width_m", "zone_lateral_m", "zone_min_height_m", "zone_max_height_m"];
 // The form's defaults are ViewerOptions' (GET /api/defaults): one place for them.
 const FORM_DEFAULTS = {};
@@ -1211,6 +1212,7 @@ const HELP = {
   board_calibration: "Use this board's calibration as the kiosk loads it (~/.config/openflight, else the reference).",
   zone: "The swing zone around the tee (l3_zone.h): points outside it are not the club. Blank keeps the firmware's starting value.",
   ball_height_m: "Resting ball centre above the ground. Empty: the session log's, else the board calibration's.",
+  radar_height_m: "Antenna centre above the ground. Empty: the enclosure's rig file (config/enclosure_v3_rig_geometry.json), as the kiosk uses.",
   useFreeze: "Treat the recorded freeze as impact so the ball tracker runs from it (sound-triggered captures).",
   run: "Replay this capture through the firmware's own C code with the settings above.",
   reset: "Back to the values the capture was recorded with (session log).",

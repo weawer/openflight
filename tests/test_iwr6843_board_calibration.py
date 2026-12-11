@@ -15,6 +15,8 @@ from openflight.iwr6843.calibration import Calibration
 from openflight.iwr6843.firmware_replay import ReplayConfig
 
 REFERENCE = "config/iwr6843_calibration_reference.json"
+# The mount height is the rig file's, never the calibration's; any value serves here.
+HEIGHT_M = 0.05
 
 
 def test_identity_is_zero_attitude_and_unit_elements():
@@ -25,7 +27,7 @@ def test_identity_is_zero_attitude_and_unit_elements():
 
 def test_from_calibration_maps_tilt_bias_and_elements():
     cal = Calibration.load(REFERENCE)
-    board = BoardCalibration.from_calibration(cal)
+    board = BoardCalibration.from_calibration(cal, radar_height_m=HEIGHT_M)
     assert board.pitch_deg == pytest.approx(math.degrees(cal.tilt_rad))
     assert (board.yaw_deg, board.roll_deg, board.el_offset_deg) == (0.0, 0.0, 0.0)
     assert board.az_offset_rad == 0.0
@@ -41,7 +43,7 @@ def test_a_measured_azimuth_offset_reaches_the_board(tmp_path):
     raw["azimuth_offset_rad"] = 0.42
     path = tmp_path / "cal.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
-    board = BoardCalibration.from_file(path)
+    board = BoardCalibration.from_file(path, radar_height_m=HEIGHT_M)
     assert board.az_offset_rad == pytest.approx(0.42)
     assert board.cal_args[3] == pytest.approx(0.42)
     assert board.replay_overrides()["azimuth_offset_rad"] == pytest.approx(0.42)
@@ -54,20 +56,21 @@ def test_an_azimuth_offset_that_is_not_a_phase_is_refused(tmp_path, value):
     path = tmp_path / "cal.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="azimuth_offset_rad"):
-        BoardCalibration.from_file(path)
+        BoardCalibration.from_file(path, radar_height_m=HEIGHT_M)
 
 
 def test_file_values_round_trip_to_the_json():
     raw = Calibration.load(REFERENCE).meta
-    board = BoardCalibration.from_file(REFERENCE)
+    board = BoardCalibration.from_file(REFERENCE, radar_height_m=HEIGHT_M)
     assert board.elem_phase_rad == pytest.approx(tuple(raw["elem_phase_rad"]))
     assert board.elem_gain == pytest.approx(tuple(raw["elem_gain"]))
 
 
 def test_replay_overrides_are_replay_config_fields():
-    overrides = BoardCalibration.from_file(REFERENCE).replay_overrides()
+    overrides = BoardCalibration.from_file(REFERENCE, radar_height_m=HEIGHT_M).replay_overrides()
     config = ReplayConfig(tee_bin=34, **overrides)
-    assert config.elem_gain == BoardCalibration.from_file(REFERENCE).elem_gain
+    board = BoardCalibration.from_file(REFERENCE, radar_height_m=HEIGHT_M)
+    assert config.elem_gain == board.elem_gain
 
 
 @pytest.mark.parametrize("gains", [(1.0,) * 7, (1.0,) * 7 + (0.0,), (1.0,) * 7 + (float("nan"),)])
@@ -179,3 +182,35 @@ def test_the_firmware_defaults_are_recognised(radar, ball, defaults):
 
     board = replace(BoardCalibration.identity(), radar_height_m=radar, tee_ball_height_m=ball)
     assert board.ball_fit_heights_are_the_firmware_defaults is defaults
+
+
+# --- the radar height comes from the enclosure's rig file (merge with fusion) ---
+
+
+def test_the_reference_calibration_carries_no_radar_height():
+    """The shipped reference leaves the height to the rig file, so a board built
+    from it alone refuses rather than assume a mount."""
+    with pytest.raises(ValueError, match="rig file"):
+        BoardCalibration.from_file(REFERENCE)
+
+
+def test_an_explicit_radar_height_is_the_boards():
+    board = BoardCalibration.from_file(REFERENCE, radar_height_m=0.21)
+    assert board.radar_height_m == pytest.approx(0.21)
+    assert BoardCalibration.from_calibration(
+        Calibration.load(REFERENCE), radar_height_m=0.21
+    ).radar_height_m == pytest.approx(0.21)
+
+
+def test_a_height_in_the_calibration_file_is_not_the_mounts(tmp_path):
+    """Calibration.load drops it: only the rig file (or an explicit value) says
+    where the board is mounted."""
+    data = json.loads(Path(REFERENCE).read_text())
+    data["radar_height_m"] = 0.152
+    path = tmp_path / "cal.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="rig file"):
+        BoardCalibration.from_file(path)
+    assert BoardCalibration.from_file(path, radar_height_m=0.05).radar_height_m == pytest.approx(
+        0.05
+    )

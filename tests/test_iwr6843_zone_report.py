@@ -20,6 +20,9 @@ from openflight.iwr6843.zone_report import (
     totals,
 )
 
+# The mount height is the rig file's, never the calibration's; any value serves here.
+HEIGHT_M = 0.05
+
 
 def labels(club=(), ball=()) -> Labels:
     return Labels(
@@ -102,7 +105,9 @@ def test_the_report_runs_over_a_recordings_folder():
     results = run_report(
         [folder],
         SwingZone(),
-        BoardCalibration.from_file("config/iwr6843_calibration_reference.json"),
+        BoardCalibration.from_file(
+            "config/iwr6843_calibration_reference.json", radar_height_m=HEIGHT_M
+        ),
     )
     assert results and all(set(r.tallies) == {"impact", "club", "stray"} for r in results)
     total = totals(results)
@@ -118,7 +123,9 @@ def test_the_report_runs_over_a_recordings_folder():
                 max_height_m=10.0,
                 require_angles=False,
             ),
-            BoardCalibration.from_file("config/iwr6843_calibration_reference.json"),
+            BoardCalibration.from_file(
+                "config/iwr6843_calibration_reference.json", radar_height_m=HEIGHT_M
+            ),
         )
     )
     assert all(t.inside == t.points for t in wide.values()), (
